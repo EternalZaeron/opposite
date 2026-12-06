@@ -1,0 +1,17 @@
+import { generateKeyPairSigner, getTransactionDecoder, getBase64Encoder, getBase64EncodedWireTransaction, partiallySignTransaction } from '@solana/kit';
+const B = 'https://opposite.pro/api/arena';
+const req = async (p: string, b?: any) => { const r = await fetch(B + p, b ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) } : {}); const j = await r.json(); if (!r.ok) throw new Error(p + ': ' + j.error); return j; };
+const sign = async (tx: string, s: any) => getBase64EncodedWireTransaction(await partiallySignTransaction([s.keyPair], getTransactionDecoder().decode(getBase64Encoder().encode(tx)) as any));
+const run = async (p: string, b: any, s: any) => { const { tx, room } = await req(p, b); await req('/send', { tx: await sign(tx, s), room: room ?? b.room }); return room; };
+const A = await generateKeyPairSigner();
+await req('/faucet', { wallet: A.address });
+const room = await run('/create', { title: 'Friday desk', mode: 'trading', paper: true, entry: 5, maxPlayers: 6, roundMins: 30, rounds: 3, startInMins: 0, payout: 'top3', wallet: A.address }, A);
+await run('/join', { wallet: A.address, room }, A);
+await req('/bot', { room, wallet: A.address }); await req('/bot', { room, wallet: A.address });
+await run('/start', { wallet: A.address, room }, A);
+const trade = async (q: any) => { const b = await req('/paper/build', { room, wallet: A.address, ...q }); return (await req('/paper/order', { room, wallet: A.address, nonce: b.nonce, tx: await sign(b.tx, A) })).message; };
+const mk = (await req(`/paper/${room}?wallet=${A.address}`)).markets; const sol = mk.find((m: any) => m.symbol === 'SOL').mark; const btc = mk.find((m: any) => m.symbol === 'BTC').mark;
+console.log(await trade({ act: 'market', symbol: 'SOL', side: 'buy', usd: 3000, leverage: 10, tp: +(sol * 1.06).toFixed(2), sl: +(sol * 0.96).toFixed(2) }));
+console.log(await trade({ act: 'market', symbol: 'BTC', side: 'sell', usd: 4000, leverage: 5 }));
+console.log(await trade({ act: 'limit', symbol: 'SOL', side: 'buy', usd: 1500, leverage: 10, price: +(sol * 0.985).toFixed(2) }));
+console.log(room, A.address);

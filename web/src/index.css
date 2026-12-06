@@ -417,3 +417,22 @@ button { cursor: pointer; }
 .mpick-h .faint { font-size: 12px; white-space: nowrap; }
 .mpick-l { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 12px; max-height: 150px; overflow-y: auto; }
 .mpick-l .chip { font-family: var(--mono); font-size: 11.5px; padding: 4px 10px; }
+.dk-types { display: flex; gap: 14px; border-bottom: 1px solid var(--line-soft); margin-top: -2px; }
+.dk-types button { background: transparent; border: 0; border-bottom: 2px solid transparent; color: var(--faint); font: 500 12.5px var(--sans); padding: 2px 0 7px; cursor: pointer; }
+.dk-types button.on { color: var(--text); border-bottom-color: var(--text); }
+.dk-types button:disabled { opacity: .4; cursor: not-allowed; }
+.dk-link { background: transparent; border: 0; padding: 0; color: var(--muted); font: inherit; font-size: 11px; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.dk-link:hover { color: var(--text); }
+.dk-check { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--dim); cursor: pointer; user-select: none; }
+.dk-check input { accent-color: #e9ebee; margin: 0; }
+.dk-tpsl { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: -4px; }
+.dk-input.sm input { font-size: 13px; padding: 7px 9px; }
+.dk-input.sm em { font-size: 11px; padding-right: 9px; }
+.dk-acts { display: flex; gap: 6px; justify-content: flex-end; }
+.dk-liq { color: #e0a63a; }
+.dk-edit-row td { background: var(--bg); padding: 0; cursor: default; }
+.dk-tpsl-edit { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; padding: 12px 14px; }
+.dk-tpsl-edit label { display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; color: var(--faint); min-width: 160px; flex: 1; }
+.dk-tpsl-b { display: flex; gap: 6px; }
+.dk-table a { color: var(--muted); font-size: 12px; }
+.dk-table a:hover { color: var(--text); }

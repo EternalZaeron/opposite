@@ -1,67 +1,84 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { Buffer } from 'buffer';
-import { createChart, type IChartApi, type ISeriesApi, type IPriceLine, type UTCTimestamp } from 'lightweight-charts';
+import { createChart, LineStyle, type IChartApi, type ISeriesApi, type IPriceLine, type UTCTimestamp } from 'lightweight-charts';
 import { ComputeBudgetProgram, PublicKey, TransactionInstruction, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import type { WalletState } from './wallet';
-import { FREE_PHOENIX, freePhoenix, money, post, readToken, saveToken, signIn, usePoll, type Room } from './lib';
+import { explorer, FREE_PHOENIX, freePhoenix, money, post, toB64, usePoll, type Room } from './lib';
 
 // ---------- shared shapes ----------
 export interface DeskMarket { symbol: string; name: string; kind: string; logo: string | null; maxLev: number; mark: number; prev: number; vol: number; funding: number }
-interface DPos { key: string; symbol: string; size: number; entry: number; mark: number; pnl: number; lev?: number; margin?: number; close: () => Promise<void> }
-interface Fill { symbol: string; size: number; price: number; fee: number; at_ms: number }
-interface Side { k: string; v: string; tone?: 'up' | 'down' }
+interface DPos { key: string; symbol: string; size: number; entry: number; mark: number; pnl: number; lev?: number; margin?: number; liq?: number | null; tp?: number | null; sl?: number | null; close: () => Promise<string>; setTpSl?: (tp: number | null, sl: number | null) => Promise<string> }
+interface DOrder { id: number; symbol: string; side: 'buy' | 'sell'; usd: number; lev: number; price: number; tp: number | null; sl: number | null; cancel: () => Promise<string> }
+interface Fill { symbol: string; size: number; price: number; fee: number; at_ms: number; kind?: string; sig?: string | null }
+interface Stat { k: string; v: string; tone?: 'up' | 'down' }
+interface Ticket { symbol: string; side: 'buy' | 'sell'; usd: number; lev: number; type: 'market' | 'limit'; price?: number; tp?: number | null; sl?: number | null }
 interface Engine {
-  ready: boolean;
-  /** what the ticket can spend on margin */
   free: number;
-  account: Side[];
+  account: Stat[];
   positions: DPos[];
+  orders?: DOrder[];
   fills?: Fill[];
   minUsd: number;
   feeRate: number | null;
-  /** blocks the ticket with a message and an action (no Phoenix account, nothing to trade with) */
-  gate?: { text: string; action?: { label: string; run: () => Promise<void> }; alt?: { label: string; run: () => Promise<void> } };
-  place: (p: { symbol: string; side: 'buy' | 'sell'; usd: number; lev: number }) => Promise<string>;
+  limits: boolean;
+  /** what a fill would be liquidated at; null: the venue decides */
+  liq: ((entry: number, long: boolean, lev: number) => number) | null;
+  gate?: { text: string; action?: { label: string; run: () => Promise<void> } };
+  place: (t: Ticket) => Promise<string>;
+  signs: string;
 }
 
-export const price = (x: number) => (!isFinite(x) ? '—' : x >= 1000 ? x.toLocaleString('en-US', { maximumFractionDigits: 1 }) : x >= 1 ? x.toFixed(2) : x.toPrecision(4));
+export const price = (x: number) => (x == null || !isFinite(x) ? '—' : x >= 1000 ? x.toLocaleString('en-US', { maximumFractionDigits: 1 }) : x >= 1 ? x.toFixed(2) : x.toPrecision(4));
 const pct = (x: number) => `${x >= 0 ? '+' : ''}${x.toFixed(2)}%`;
 const compact = (x: number) => (x >= 1e9 ? `$${(x / 1e9).toFixed(2)}B` : x >= 1e6 ? `$${(x / 1e6).toFixed(2)}M` : x >= 1e3 ? `$${(x / 1e3).toFixed(1)}K` : `$${x.toFixed(0)}`);
 const friendly = (e: unknown) => { const m = (e as Error)?.message || String(e); return /reject|cancel|denied/i.test(m) ? 'You cancelled it in your wallet.' : m; };
+const numOrNull = (s: string) => { const n = Number(s); return s.trim() && n > 0 ? n : null; };
+const KIND: Record<string, string> = { order: 'Market', limit: 'Limit', tp: 'Take-profit', sl: 'Stop', liq: 'Liquidation' };
+const prov = (wallet: WalletState) => { const p = wallet.provider() as any; if (!p?.signTransaction || !wallet.pubkey) throw new Error('This wallet cannot sign transactions. Use Phantom, Solflare or Backpack.'); return p; };
 
-// ---------- paper: virtual dollars at Phoenix prices ----------
-interface PaperBook { equity: number; free: number; used: number; start: number; pos: { symbol: string; size: number; entry: number; mark: number; pnl: number; lev: number; margin: number; notional: number }[]; fills: Fill[] }
+// ---------- demo: virtual dollars at Phoenix prices; every action is a devnet transaction the player signs ----------
+interface PaperBook {
+  equity: number; free: number; used: number; start: number;
+  pos: { symbol: string; size: number; entry: number; mark: number; pnl: number; lev: number; margin: number; liq: number; tp: number | null; sl: number | null }[];
+  orders: Omit<DOrder, 'cancel'>[]; fills: Fill[];
+}
 function usePaper(room: Room, wallet: WalletState, on: boolean): Engine {
   const [b, reload] = usePoll<PaperBook>(on ? `/api/arena/paper/${room.pda}?wallet=${wallet.pubkey}` : null, 3000);
-  const send = async (body: Record<string, unknown>) => {
-    let token = readToken(wallet.pubkey!) ?? await signIn(wallet);
-    const go = () => post<{ price: number }>('/api/arena/paper/order', { room: room.pda, ...body }, { 'x-arena-token': token });
-    let r;
-    try { r = await go(); } catch (e) { if (!/Sign in/.test((e as Error).message)) throw e; saveToken(wallet.pubkey!, null); token = await signIn(wallet); r = await go(); }
+  const send = async (q: Record<string, unknown>) => {
+    const p = prov(wallet);
+    const { tx, nonce } = await post<{ tx: string; nonce: string }>('/api/arena/paper/build', { room: room.pda, wallet: wallet.pubkey, ...q });
+    const signed = (await p.signTransaction(VersionedTransaction.deserialize(Buffer.from(tx, 'base64')))) as VersionedTransaction;
+    const r = await post<{ message: string; signature: string }>('/api/arena/paper/order', { room: room.pda, wallet: wallet.pubkey, nonce, tx: toB64(signed.serialize()) });
     reload();
-    return `Filled at ${price(r.price)}.`;
+    return r.message;
   };
   const ret = b ? (b.equity / b.start - 1) * 100 : 0;
   return {
-    ready: !!b,
     free: Math.max(0, b?.free ?? 0),
-    minUsd: 10,
-    feeRate: 0.0005,
+    minUsd: 10, feeRate: 0.0005, limits: true,
+    signs: 'Each order is a devnet transaction you sign; Opposite pays the fee. Virtual dollars at Phoenix prices.',
+    liq: (entry, long, lev) => (long ? entry * (1 - 0.9 / lev) : entry * (1 + 0.9 / lev)),
     account: b ? [
       { k: 'Equity', v: money(b.equity) },
       { k: 'Return', v: pct(ret), tone: ret >= 0 ? 'up' : 'down' },
       { k: 'Free margin', v: money(Math.max(0, b.free)) },
+      { k: 'In positions', v: money(b.used) },
     ] : [],
-    positions: (b?.pos ?? []).map((p) => ({ key: p.symbol, symbol: p.symbol, size: p.size, entry: p.entry, mark: p.mark, pnl: p.pnl, lev: p.lev, margin: p.margin, close: async () => { await send({ symbol: p.symbol, close: true }); } })),
+    positions: (b?.pos ?? []).map((p) => ({
+      key: p.symbol, symbol: p.symbol, size: p.size, entry: p.entry, mark: p.mark, pnl: p.pnl, lev: p.lev, margin: p.margin, liq: p.liq, tp: p.tp, sl: p.sl,
+      close: () => send({ act: 'close', symbol: p.symbol }),
+      setTpSl: (tp, sl) => send({ act: 'tpsl', symbol: p.symbol, tp, sl }),
+    })),
+    orders: (b?.orders ?? []).map((o) => ({ ...o, cancel: () => send({ act: 'cancel', symbol: o.symbol, id: o.id }) })),
     fills: b?.fills,
-    place: (p) => send({ symbol: p.symbol, side: p.side, usd: p.usd, leverage: p.lev }),
+    place: (t) => send({ act: t.type, symbol: t.symbol, side: t.side, usd: t.usd, leverage: t.lev, price: t.price, tp: t.tp, sl: t.sl }),
   };
 }
 
 // ---------- real: Phoenix orders built by Opposite, signed in the player's wallet ----------
 interface ApiIx { programId: string; keys: { pubkey: string; isSigner: boolean; isWritable: boolean }[]; data: number[] }
 interface Built { instructions: ApiIx[]; blockhash: string; lastValidBlockHeight: number }
-interface Acct { registered: boolean; crossCollateral: number; positions: { symbol: string; size: number; entry: number; subaccount: number; collateral: number; mark: number }[]; orders: number }
+interface Acct { registered: boolean; crossCollateral: number; positions: { symbol: string; size: number; entry: number; subaccount: number; collateral: number; mark: number; tp: number | null; sl: number | null }[]; orders: number }
 function toTx(b: Built, payer: string, computeUnits?: number) {
   const ixs = b.instructions.map((i) => new TransactionInstruction({
     programId: new PublicKey(i.programId),
@@ -74,17 +91,16 @@ function toTx(b: Built, payer: string, computeUnits?: number) {
 function useReal(room: Room, wallet: WalletState, on: boolean): Engine {
   const [a, reload] = usePoll<Acct>(on ? `/api/arena/real/${room.pda}?wallet=${wallet.pubkey}` : null, 6000);
   const [selfPay, setSelfPay] = useState(!FREE_PHOENIX);
-  const prov = () => { const p = wallet.provider() as any; if (!p?.signTransaction) throw new Error('This wallet cannot sign transactions. Use Phantom, Solflare or Backpack.'); return p; };
   const run = async (build: () => Promise<Built>) => {
     const b = await build();
-    const signed = (await prov().signTransaction(toTx(b, wallet.pubkey!, 600_000))) as VersionedTransaction;
+    const signed = (await prov(wallet).signTransaction(toTx(b, wallet.pubkey!, 600_000))) as VersionedTransaction;
     await post<{ signature: string }>('/api/arena/real/send', { room: room.pda, wallet: wallet.pubkey, tx: Buffer.from(signed.serialize()).toString('base64') });
     setTimeout(reload, 2500);
     return 'Sent to Phoenix.';
   };
   const register = async () => {
     const b = await post<Built>('/api/arena/real/register', { wallet: wallet.pubkey });
-    const signed = (await prov().signTransaction(toTx(b, wallet.pubkey!))) as VersionedTransaction;
+    const signed = (await prov(wallet).signTransaction(toTx(b, wallet.pubkey!))) as VersionedTransaction;
     await post('/api/arena/real/register', { wallet: wallet.pubkey, transaction: Buffer.from(signed.serialize()).toString('base64') });
     setTimeout(reload, 2500);
   };
@@ -96,34 +112,30 @@ function useReal(room: Room, wallet: WalletState, on: boolean): Engine {
       : { label: 'Open my Phoenix account', run: register },
   } : free < 1 ? { text: `You have ${money(free)} free on Phoenix. Deposit USDC there to trade in this room; it shows up here in a few seconds.`, action: { label: 'Deposit on Phoenix', run: async () => { open('https://app.phoenix.trade', '_blank', 'noopener'); } } } : undefined;
   return {
-    ready: !!a,
-    free,
-    minUsd: 5,
-    feeRate: null,
+    free, minUsd: 5, feeRate: null, limits: false, liq: null,
+    signs: 'Real USDC on Phoenix mainnet. Only orders placed here count for this room; each opens its own isolated position.',
     gate,
-    account: a?.registered ? [
-      { k: 'Free on Phoenix', v: money(free) },
-      { k: 'Orders here', v: String(a.orders) },
-    ] : [],
+    account: a?.registered ? [{ k: 'Free on Phoenix', v: money(free) }, { k: 'Orders here', v: String(a.orders) }] : [],
     positions: (a?.positions ?? []).filter((p) => p.subaccount > 0).map((p) => ({
-      key: String(p.subaccount), symbol: p.symbol, size: p.size, entry: p.entry, mark: p.mark, pnl: p.mark ? p.size * (p.mark - p.entry) : 0, margin: p.collateral,
-      close: async () => { await run(() => post<Built>('/api/arena/real/close', { room: room.pda, wallet: wallet.pubkey, symbol: p.symbol, subaccount: p.subaccount })); },
+      key: String(p.subaccount), symbol: p.symbol, size: p.size, entry: p.entry, mark: p.mark, pnl: p.mark ? p.size * (p.mark - p.entry) : 0, margin: p.collateral, tp: p.tp, sl: p.sl,
+      close: () => run(() => post<Built>('/api/arena/real/close', { room: room.pda, wallet: wallet.pubkey, symbol: p.symbol, subaccount: p.subaccount })),
     })),
-    place: (p) => run(() => post<Built>('/api/arena/real/order', { room: room.pda, wallet: wallet.pubkey, symbol: p.symbol, side: p.side, usd: p.usd, leverage: p.lev })),
+    place: (t) => run(() => post<Built>('/api/arena/real/order', { room: room.pda, wallet: wallet.pubkey, symbol: t.symbol, side: t.side, usd: t.usd, leverage: t.lev, tp: t.tp, sl: t.sl })),
   };
 }
 
 // ---------- the chart ----------
 const TFS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
 interface Candle { t: number; o: number; h: number; l: number; c: number; v: number }
-function Chart({ symbol, entry }: { symbol: string; entry?: { price: number; long: boolean } }) {
+interface Line { price: number; color: string; title: string; dashed?: boolean }
+function Chart({ symbol, lines }: { symbol: string; lines: Line[] }) {
   const [tf, setTf] = useState<(typeof TFS)[number]>('15m');
   const [d, , err] = usePoll<{ symbol: string; tf: string; candles: Candle[] }>(`/api/arena/candles?symbol=${symbol}&tf=${tf}`, 5000);
   const el = useRef<HTMLDivElement>(null);
   const chart = useRef<IChartApi | null>(null);
   const cs = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const vs = useRef<ISeriesApi<'Histogram'> | null>(null);
-  const line = useRef<IPriceLine | null>(null);
+  const drawn = useRef<IPriceLine[]>([]);
   const fitted = useRef('');
   useEffect(() => {
     if (!el.current) return;
@@ -131,7 +143,7 @@ function Chart({ symbol, entry }: { symbol: string; entry?: { price: number; lon
       layout: { background: { color: 'transparent' }, textColor: '#7d858e', fontFamily: 'GeistMono, monospace', fontSize: 11 },
       grid: { vertLines: { color: 'rgba(255,255,255,.035)' }, horzLines: { color: 'rgba(255,255,255,.035)' } },
       rightPriceScale: { borderVisible: false, scaleMargins: { top: 0.08, bottom: 0.2 } },
-      timeScale: { borderVisible: false, timeVisible: true, secondsVisible: false, rightOffset: 6 },
+      timeScale: { borderVisible: false, timeVisible: true, secondsVisible: false, rightOffset: 4 },
       crosshair: { horzLine: { color: '#4a5058', labelBackgroundColor: '#262b31' }, vertLine: { color: '#4a5058', labelBackgroundColor: '#262b31' } },
       autoSize: true,
     });
@@ -139,24 +151,35 @@ function Chart({ symbol, entry }: { symbol: string; entry?: { price: number; lon
     vs.current = c.addHistogramSeries({ priceScaleId: 'v', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false });
     c.priceScale('v').applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
     chart.current = c;
-    return () => { c.remove(); chart.current = null; cs.current = null; vs.current = null; line.current = null; };
+    // the chart is sized after the first data arrives: refit whenever its box changes, until the player scrolls it
+    let touched = false;
+    const stop = () => { touched = true; };
+    el.current.addEventListener('wheel', stop, { passive: true });
+    el.current.addEventListener('mousedown', stop);
+    el.current.addEventListener('touchstart', stop, { passive: true });
+    const ro = new ResizeObserver(() => { if (!touched) c.timeScale().fitContent(); });
+    ro.observe(el.current);
+    return () => { ro.disconnect(); c.remove(); chart.current = null; cs.current = null; vs.current = null; drawn.current = []; };
   }, []);
   useEffect(() => {
     if (!d || d.symbol !== symbol || d.tf !== tf || !cs.current || !vs.current) return;
-    const decimals = d.candles.length ? Math.min(8, Math.max(1, 3 - Math.floor(Math.log10(Math.max(1e-9, d.candles[d.candles.length - 1].c))))) : 2;
+    const last = d.candles[d.candles.length - 1]?.c ?? 1;
+    const decimals = Math.min(8, Math.max(1, 3 - Math.floor(Math.log10(Math.max(1e-9, last)))));
     cs.current.applyOptions({ priceFormat: { type: 'price', precision: decimals, minMove: 10 ** -decimals } });
     cs.current.setData(d.candles.map((k) => ({ time: k.t as UTCTimestamp, open: k.o, high: k.h, low: k.l, close: k.c })));
     vs.current.setData(d.candles.map((k) => ({ time: k.t as UTCTimestamp, value: k.v, color: k.c >= k.o ? 'rgba(63,197,154,.22)' : 'rgba(240,97,109,.22)' })));
     if (fitted.current !== symbol + tf) { chart.current?.timeScale().fitContent(); fitted.current = symbol + tf; }
   }, [d, symbol, tf]);
+  const key = lines.map((l) => `${l.title}${l.price}`).join('|');
   useEffect(() => {
-    if (!cs.current) return;
-    if (line.current) { cs.current.removePriceLine(line.current); line.current = null; }
-    if (entry) line.current = cs.current.createPriceLine({ price: entry.price, color: entry.long ? '#3fc59a' : '#f0616d', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: entry.long ? 'Long entry' : 'Short entry' });
-  }, [entry?.price, entry?.long]);
+    const s = cs.current;
+    if (!s) return;
+    for (const l of drawn.current) s.removePriceLine(l);
+    drawn.current = lines.map((l) => s.createPriceLine({ price: l.price, color: l.color, lineWidth: 1, lineStyle: l.dashed ? LineStyle.Dashed : LineStyle.Dotted, axisLabelVisible: true, title: l.title }));
+  }, [key]);
   return (
     <div className="dk-chart">
-      <div className="dk-tfs">{TFS.map((x) => <button key={x} className={tf === x ? 'on' : ''} onClick={() => setTf(x)}>{x}</button>)}{err && !d && <span className="faint">{err}</span>}</div>
+      <div className="dk-tfs">{TFS.map((x) => <button key={x} className={tf === x ? 'on' : ''} onClick={() => { setTf(x); }}>{x}</button>)}{err && !d && <span className="faint">{err}</span>}</div>
       <div className="dk-canvas" ref={el} />
     </div>
   );
@@ -203,8 +226,26 @@ function Picker({ list, value, onPick }: { list: DeskMarket[]; value: DeskMarket
   );
 }
 
+/** inline take-profit / stop editor under a position */
+function TpSlEdit({ p, onSave, onDone }: { p: DPos; onSave: (tp: number | null, sl: number | null) => Promise<void>; onDone: () => void }) {
+  const [tp, setTp] = useState(p.tp ? String(p.tp) : '');
+  const [sl, setSl] = useState(p.sl ? String(p.sl) : '');
+  const long = p.size > 0;
+  const off = (x: string) => { const n = numOrNull(x); return n ? pct(((n / p.entry - 1) * 100) * (long ? 1 : -1) * (p.lev ?? 1)) : ''; };
+  return (
+    <div className="dk-tpsl-edit">
+      <label><span>Take-profit</span><div className="dk-input sm"><input className="num" inputMode="decimal" placeholder={long ? 'above entry' : 'below entry'} value={tp} onChange={(e) => setTp(e.target.value.replace(/[^\d.]/g, ''))} /><em>{off(tp)}</em></div></label>
+      <label><span>Stop</span><div className="dk-input sm"><input className="num" inputMode="decimal" placeholder={long ? 'below entry' : 'above entry'} value={sl} onChange={(e) => setSl(e.target.value.replace(/[^\d.]/g, ''))} /><em>{off(sl)}</em></div></label>
+      <div className="dk-tpsl-b">
+        <button className="btn sm" onClick={onDone}>Cancel</button>
+        <button className="btn gold sm" onClick={() => onSave(numOrNull(tp), numOrNull(sl)).then(onDone, () => {})}>Save</button>
+      </div>
+    </div>
+  );
+}
+
 // ---------- the desk ----------
-/** a perp exchange screen inside the room: market bar, chart, ticket, positions. Paper and real money share it. */
+/** a perp exchange screen inside the room: market bar, chart, ticket, positions, orders, trades */
 export function Desk({ room, wallet }: { room: Room; wallet: WalletState }) {
   const paper = room.paper;
   const pe = usePaper(room, wallet, paper);
@@ -215,26 +256,53 @@ export function Desk({ room, wallet }: { room: Room; wallet: WalletState }) {
   const [symbol, setSymbol] = useState(room.markets?.[0] ?? 'SOL');
   const m = list.find((x) => x.symbol === symbol) ?? list[0];
   const [side, setSide] = useState<'buy' | 'sell'>('buy');
+  const [type, setType] = useState<'market' | 'limit'>('market');
   const [usdText, setUsdText] = useState('');
+  const [limitText, setLimitText] = useState('');
+  const [withTpSl, setWithTpSl] = useState(false);
+  const [tpText, setTpText] = useState('');
+  const [slText, setSlText] = useState('');
   const [lev, setLev] = useState(5);
-  const [tab, setTab] = useState<'pos' | 'fills'>('pos');
+  const [tab, setTab] = useState<'pos' | 'orders' | 'fills'>('pos');
+  const [editing, setEditing] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ t: string; bad?: boolean } | null>(null);
-  useEffect(() => { if (m && lev > m.maxLev) setLev(m.maxLev); }, [m?.symbol]);
+  useEffect(() => { if (m && lev > m.maxLev) setLev(m.maxLev); setLimitText(''); setTpText(''); setSlText(''); }, [m?.symbol]); // eslint-disable-line
+  useEffect(() => { if (!e.limits) setType('market'); }, [e.limits]);
   if (!m) return <div className="desk"><div className="dk-loading faint">Loading Phoenix markets…</div></div>;
 
   const live = room.status === 'live';
   const usd = Number(usdText) || 0;
+  const limit = type === 'limit' ? numOrNull(limitText) : null;
+  const ref = limit ?? m.mark;
   const margin = usd / lev;
   const power = e.free * lev;
   const ch = (m.mark / m.prev - 1) * 100;
-  const held = e.positions.find((p) => p.symbol === m.symbol);
-  const why = !live ? 'Trading opens when the room starts.' : usd < e.minUsd ? `Minimum order is ${money(e.minUsd)}.` : margin > e.free + 1e-9 ? `Needs ${money(margin)} of margin; ${money(e.free)} is free.` : null;
+  const long = side === 'buy';
+  const tp = withTpSl ? numOrNull(tpText) : null;
+  const sl = withTpSl ? numOrNull(slText) : null;
+  const estLiq = e.liq ? e.liq(ref, long, lev) : null;
+  const why = !live ? 'Trading opens when the room starts.'
+    : type === 'limit' && !limit ? 'Set a limit price.'
+    : type === 'limit' && (long ? limit! >= m.mark : limit! <= m.mark) ? `A limit ${long ? 'buy goes below' : 'sell goes above'} the current price. For an instant fill use Market.`
+    : usd < e.minUsd ? `Minimum order is ${money(e.minUsd)}.`
+    : margin > e.free + 1e-9 ? `Needs ${money(margin)} of margin; ${money(e.free)} is free.`
+    : tp != null && !(long ? tp > ref : tp < ref) ? `Take-profit goes ${long ? 'above' : 'below'} the entry for a ${long ? 'long' : 'short'}.`
+    : sl != null && !(long ? sl < ref : sl > ref) ? `Stop goes ${long ? 'below' : 'above'} the entry for a ${long ? 'long' : 'short'}.`
+    : null;
   const act = async (label: string, f: () => Promise<string | void>) => {
     setBusy(label); setMsg(null);
-    try { const t = await f(); if (t) setMsg({ t }); } catch (x) { setMsg({ t: friendly(x), bad: true }); }
-    setBusy(null);
+    try { const t = await f(); if (t) setMsg({ t }); } catch (x) { setMsg({ t: friendly(x), bad: true }); throw x; } finally { setBusy(null); }
   };
+  const held = e.positions.find((p) => p.symbol === m.symbol);
+  const lines: Line[] = [
+    ...(held ? [{ price: held.entry, color: held.size > 0 ? '#3fc59a' : '#f0616d', title: held.size > 0 ? 'Long' : 'Short' }] : []),
+    ...(held?.liq ? [{ price: held.liq, color: '#e0a63a', title: 'Liq.', dashed: true }] : []),
+    ...(held?.tp ? [{ price: held.tp, color: '#a3aab2', title: 'TP', dashed: true }] : []),
+    ...(held?.sl ? [{ price: held.sl, color: '#a3aab2', title: 'Stop', dashed: true }] : []),
+    ...(e.orders ?? []).filter((o) => o.symbol === m.symbol).map((o) => ({ price: o.price, color: '#c4c9cf', title: `Limit ${o.side === 'buy' ? 'buy' : 'sell'}`, dashed: true })),
+  ];
+  const tpPct = (x: number | null) => (x ? pct(((x / ref - 1) * 100) * (long ? 1 : -1) * lev) : '');
 
   return (
     <div className="desk">
@@ -245,24 +313,34 @@ export function Desk({ room, wallet }: { room: Room; wallet: WalletState }) {
         <div className="dk-stat hide-n"><span>24h volume</span><b className="num">{compact(m.vol)}</b></div>
         <div className="dk-stat hide-n"><span>Max leverage</span><b className="num">{m.maxLev}×</b></div>
         <span className="grow" />
-        <span className="dk-mode">{paper ? 'Paper · Phoenix prices' : 'Real USDC · Phoenix mainnet'}</span>
+        <span className="dk-mode">{paper ? 'Demo · devnet · Phoenix prices' : 'Real USDC · Phoenix mainnet'}</span>
       </div>
 
-      <Chart symbol={m.symbol} entry={held ? { price: held.entry, long: held.size > 0 } : undefined} />
+      <Chart symbol={m.symbol} lines={lines} />
 
       <div className="dk-ticket">
         {e.account.length > 0 && <div className="dk-acct">{e.account.map((a) => <div key={a.k}><span>{a.k}</span><b className={`num ${a.tone ?? ''}`}>{a.v}</b></div>)}</div>}
         {e.gate ? (
           <div className="dk-gate">
             <p>{e.gate.text}</p>
-            {e.gate.action && <button className="btn gold wide" disabled={!!busy} onClick={() => act('gate', async () => { await e.gate!.action!.run(); })}>{busy === 'gate' ? 'Working…' : e.gate.action.label}</button>}
+            {e.gate.action && <button className="btn gold wide" disabled={!!busy} onClick={() => act('gate', async () => { await e.gate!.action!.run(); }).catch(() => {})}>{busy === 'gate' ? 'Working…' : e.gate.action.label}</button>}
           </div>
         ) : (
           <>
             <div className="dk-side" role="tablist">
-              <button className={side === 'buy' ? 'on buy' : ''} onClick={() => setSide('buy')}>Long</button>
-              <button className={side === 'sell' ? 'on sell' : ''} onClick={() => setSide('sell')}>Short</button>
+              <button className={long ? 'on buy' : ''} onClick={() => setSide('buy')}>Long</button>
+              <button className={!long ? 'on sell' : ''} onClick={() => setSide('sell')}>Short</button>
             </div>
+            <div className="dk-types">
+              <button className={type === 'market' ? 'on' : ''} onClick={() => setType('market')}>Market</button>
+              <button className={type === 'limit' ? 'on' : ''} disabled={!e.limits} title={e.limits ? '' : 'Limit orders are in demo rooms for now'} onClick={() => setType('limit')}>Limit</button>
+            </div>
+            {type === 'limit' && (
+              <label className="dk-field">
+                <span>Limit price <button className="dk-link" onClick={(x) => { x.preventDefault(); setLimitText(String(m.mark)); }}>Mark {price(m.mark)}</button></span>
+                <div className="dk-input"><input className="num" inputMode="decimal" placeholder={price(m.mark)} value={limitText} onChange={(x) => setLimitText(x.target.value.replace(/[^\d.]/g, ''))} /><em>USD</em></div>
+              </label>
+            )}
             <label className="dk-field">
               <span>Size</span>
               <div className="dk-input"><input className="num" inputMode="decimal" placeholder="0" value={usdText} onChange={(x) => setUsdText(x.target.value.replace(/[^\d.]/g, ''))} /><em>USD</em></div>
@@ -273,64 +351,93 @@ export function Desk({ room, wallet }: { room: Room; wallet: WalletState }) {
               <input type="range" min={1} max={m.maxLev} step={1} value={lev} onChange={(x) => setLev(Number(x.target.value))} style={{ ['--p' as string]: `${((lev - 1) / Math.max(1, m.maxLev - 1)) * 100}%` }} />
               <div className="dk-ticks num"><span>1×</span><span>{Math.round(m.maxLev / 2)}×</span><span>{m.maxLev}×</span></div>
             </div>
+            <label className="dk-check"><input type="checkbox" checked={withTpSl} onChange={(x) => setWithTpSl(x.target.checked)} /> Take-profit / Stop</label>
+            {withTpSl && (
+              <div className="dk-tpsl">
+                <div className="dk-input sm"><input className="num" inputMode="decimal" placeholder="TP price" value={tpText} onChange={(x) => setTpText(x.target.value.replace(/[^\d.]/g, ''))} /><em className={tp ? 'up' : ''}>{tpPct(tp)}</em></div>
+                <div className="dk-input sm"><input className="num" inputMode="decimal" placeholder="Stop price" value={slText} onChange={(x) => setSlText(x.target.value.replace(/[^\d.]/g, ''))} /><em className={sl ? 'down' : ''}>{tpPct(sl)}</em></div>
+              </div>
+            )}
             <dl className="dk-sum">
-              <div><dt>Size</dt><dd className="num">{usd > 0 ? `${(usd / m.mark).toPrecision(4)} ${m.symbol}` : '—'}</dd></div>
+              <div><dt>Size</dt><dd className="num">{usd > 0 ? `${(usd / ref).toPrecision(4)} ${m.symbol}` : '—'}</dd></div>
               <div><dt>Margin</dt><dd className="num">{usd > 0 ? money(margin) : '—'}</dd></div>
+              <div><dt>Liq. price</dt><dd className="num">{estLiq != null ? (usd > 0 ? price(estLiq) : '—') : 'set by Phoenix'}</dd></div>
               <div><dt>Fee</dt><dd className="num">{e.feeRate != null ? (usd > 0 ? money(usd * e.feeRate) : '—') : 'Phoenix taker fee'}</dd></div>
             </dl>
-            <button className="btn gold wide" disabled={!!why || !!busy} onClick={() => act('order', () => e.place({ symbol: m.symbol, side, usd, lev }))}>
-              {busy === 'order' ? (paper ? 'Filling…' : 'Confirm in your wallet…') : `${side === 'buy' ? 'Long' : 'Short'} ${m.symbol}`}
+            <button className={`btn gold wide dk-go ${long ? 'buy' : 'sell'}`} disabled={!!why || !!busy} onClick={() => act('order', () => e.place({ symbol: m.symbol, side, usd, lev, type, price: limit ?? undefined, tp, sl })).then(() => { setUsdText(''); }, () => {})}>
+              {busy === 'order' ? 'Confirm in your wallet…' : `${type === 'limit' ? 'Place limit ' : ''}${long ? 'Long' : 'Short'} ${m.symbol}`}
             </button>
-            {why && usd > 0 && <p className="dk-why">{why}</p>}
-            {!live && !usd && <p className="dk-why">{why}</p>}
+            {why && (usd > 0 || !live) && <p className="dk-why">{why}</p>}
           </>
         )}
         {msg && <p className={`dk-msg${msg.bad ? ' bad' : ''}`}>{msg.t}</p>}
-        <p className="dk-note">{paper ? 'Virtual dollars. Each round is judged on the change in your equity.' : 'Only orders placed here count for this room. Each opens its own isolated position on Phoenix.'}</p>
+        <p className="dk-note">{e.signs}</p>
       </div>
 
       <div className="dk-pos">
         <div className="dk-tabs">
           <button className={tab === 'pos' ? 'on' : ''} onClick={() => setTab('pos')}>Positions <span className="num faint">{e.positions.length || ''}</span></button>
+          {e.orders && <button className={tab === 'orders' ? 'on' : ''} onClick={() => setTab('orders')}>Open orders <span className="num faint">{e.orders.length || ''}</span></button>}
           {e.fills && <button className={tab === 'fills' ? 'on' : ''} onClick={() => setTab('fills')}>Trades</button>}
         </div>
-        {tab === 'pos' ? (
-          e.positions.length === 0 ? <p className="dk-empty faint">No open positions.</p> : (
-            <div className="dk-table"><table>
-              <thead><tr><th>Market</th><th className="r">Size</th><th className="r hide-n">Entry</th><th className="r hide-n">Mark</th><th className="r hide-n">Margin</th><th className="r">PnL</th><th /></tr></thead>
-              <tbody>{e.positions.map((p) => {
-                const notional = Math.abs(p.size) * (p.mark || p.entry);
-                const roe = p.margin ? (p.pnl / p.margin) * 100 : null;
-                return (
-                  <tr key={p.key} className={p.symbol === m.symbol ? 'cur' : ''} onClick={() => setSymbol(p.symbol)}>
+        {tab === 'pos' && (e.positions.length === 0 ? <p className="dk-empty faint">No open positions.</p> : (
+          <div className="dk-table"><table>
+            <thead><tr><th>Market</th><th className="r hide-n">Size</th><th className="r hide-n">Entry</th><th className="r hide-n">Mark</th><th className="r hide-n">Liq.</th><th className="r hide-n">TP / Stop</th><th className="r">PnL</th><th /></tr></thead>
+            <tbody>{e.positions.map((p) => {
+              const notional = Math.abs(p.size) * (p.mark || p.entry);
+              const roe = p.margin ? (p.pnl / p.margin) * 100 : null;
+              return (
+                <Fragment key={p.key}>
+                  <tr className={p.symbol === m.symbol ? 'cur' : ''} onClick={() => setSymbol(p.symbol)}>
                     <td><span className={`dk-dir ${p.size > 0 ? 'up' : 'down'}`}>{p.size > 0 ? 'Long' : 'Short'}</span> <b>{p.symbol}</b>{p.lev ? <span className="faint num"> {p.lev}×</span> : null}</td>
-                    <td className="r num">{money(notional)}</td>
+                    <td className="r num hide-n">{money(notional)}</td>
                     <td className="r num hide-n">{price(p.entry)}</td>
                     <td className="r num hide-n">{p.mark ? price(p.mark) : '—'}</td>
-                    <td className="r num hide-n">{p.margin != null ? money(p.margin) : '—'}</td>
+                    <td className="r num hide-n dk-liq">{p.liq ? price(p.liq) : '—'}</td>
+                    <td className="r num hide-n">{p.tp || p.sl ? `${p.tp ? price(p.tp) : '—'} / ${p.sl ? price(p.sl) : '—'}` : '—'}</td>
                     <td className={`r num ${p.pnl >= 0 ? 'up' : 'down'}`}>{p.pnl >= 0 ? '+' : ''}{money(p.pnl)}{roe != null && <span className="dk-roe hide-n"> {pct(roe)}</span>}</td>
-                    <td className="r"><button className="btn sm" disabled={!live || !!busy} onClick={(x) => { x.stopPropagation(); act('close' + p.key, async () => { await p.close(); return `Closed ${p.symbol}.`; }); }}>{busy === 'close' + p.key ? '…' : 'Close'}</button></td>
+                    <td className="r dk-acts">
+                      {p.setTpSl && <button className="btn sm" disabled={!live || !!busy} onClick={(x) => { x.stopPropagation(); setEditing(editing === p.key ? null : p.key); }}>TP/SL</button>}
+                      <button className="btn sm" disabled={!live || !!busy} onClick={(x) => { x.stopPropagation(); act('close' + p.key, p.close).catch(() => {}); }}>{busy === 'close' + p.key ? '…' : 'Close'}</button>
+                    </td>
                   </tr>
-                );
-              })}</tbody>
-            </table></div>
-          )
-        ) : (
-          !e.fills?.length ? <p className="dk-empty faint">No trades yet.</p> : (
-            <div className="dk-table"><table>
-              <thead><tr><th>Time</th><th>Market</th><th className="r">Size</th><th className="r">Price</th><th className="r hide-n">Fee</th></tr></thead>
-              <tbody>{e.fills.map((f, i) => (
-                <tr key={i}>
-                  <td className="num faint">{new Date(f.at_ms).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}</td>
-                  <td><span className={`dk-dir ${f.size > 0 ? 'up' : 'down'}`}>{f.size > 0 ? 'Buy' : 'Sell'}</span> <b>{f.symbol}</b></td>
-                  <td className="r num">{money(Math.abs(f.size) * f.price)}</td>
-                  <td className="r num">{price(f.price)}</td>
-                  <td className="r num hide-n">{money(f.fee)}</td>
-                </tr>
-              ))}</tbody>
-            </table></div>
-          )
-        )}
+                  {editing === p.key && p.setTpSl && <tr className="dk-edit-row"><td colSpan={8}><TpSlEdit p={p} onSave={(a, b) => act('tpsl', () => p.setTpSl!(a, b)).then(() => {})} onDone={() => setEditing(null)} /></td></tr>}
+                </Fragment>
+              );
+            })}</tbody>
+          </table></div>
+        ))}
+        {tab === 'orders' && (!e.orders?.length ? <p className="dk-empty faint">No open orders. Limit orders wait here until the price reaches them.</p> : (
+          <div className="dk-table"><table>
+            <thead><tr><th>Market</th><th className="r">Size</th><th className="r">Price</th><th className="r hide-n">Leverage</th><th className="r hide-n">TP / Stop</th><th /></tr></thead>
+            <tbody>{e.orders.map((o) => (
+              <tr key={o.id} onClick={() => setSymbol(o.symbol)}>
+                <td><span className={`dk-dir ${o.side === 'buy' ? 'up' : 'down'}`}>{o.side === 'buy' ? 'Buy' : 'Sell'}</span> <b>{o.symbol}</b> <span className="faint">limit</span></td>
+                <td className="r num">{money(o.usd)}</td>
+                <td className="r num">{price(o.price)}</td>
+                <td className="r num hide-n">{o.lev}×</td>
+                <td className="r num hide-n">{o.tp || o.sl ? `${o.tp ? price(o.tp) : '—'} / ${o.sl ? price(o.sl) : '—'}` : '—'}</td>
+                <td className="r"><button className="btn sm" disabled={!live || !!busy} onClick={(x) => { x.stopPropagation(); act('cancel' + o.id, o.cancel).catch(() => {}); }}>{busy === 'cancel' + o.id ? '…' : 'Cancel'}</button></td>
+              </tr>
+            ))}</tbody>
+          </table></div>
+        ))}
+        {tab === 'fills' && (!e.fills?.length ? <p className="dk-empty faint">No trades yet.</p> : (
+          <div className="dk-table"><table>
+            <thead><tr><th>Time</th><th>Market</th><th className="hide-n">Type</th><th className="r">Size</th><th className="r">Price</th><th className="r hide-n">Fee</th><th className="r">Devnet</th></tr></thead>
+            <tbody>{e.fills.map((f, i) => (
+              <tr key={i}>
+                <td className="num faint">{new Date(f.at_ms).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}</td>
+                <td><span className={`dk-dir ${f.size > 0 ? 'up' : 'down'}`}>{f.size > 0 ? 'Buy' : 'Sell'}</span> <b>{f.symbol}</b></td>
+                <td className="hide-n faint">{KIND[f.kind ?? 'order'] ?? f.kind}</td>
+                <td className="r num">{money(Math.abs(f.size) * f.price)}</td>
+                <td className="r num">{price(f.price)}</td>
+                <td className="r num hide-n">{money(f.fee)}</td>
+                <td className="r">{f.sig ? <a href={explorer(f.sig)} target="_blank" rel="noreferrer" onClick={(x) => x.stopPropagation()}>View</a> : <span className="faint">auto</span>}</td>
+              </tr>
+            ))}</tbody>
+          </table></div>
+        ))}
       </div>
     </div>
   );

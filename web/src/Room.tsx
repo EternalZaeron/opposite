@@ -23,7 +23,7 @@ export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) 
         <a href="#/" className="back">Lobby</a>
         <div className="room-h">
           <div>
-            <div className="peek-game">{r.mode === 'trading' ? `${r.paper ? 'Paper perps' : 'Real perps'} · ${!r.markets ? 'any Phoenix market' : r.markets.length === 1 ? `${r.markets[0]} only` : r.markets.join(', ')}` : r.realBets ? 'Polymarket picks · real bets via Jupiter' : 'Polymarket picks'}{r.private && <> · <Lock /> password</>}</div>
+            <div className="peek-game">{r.mode === 'trading' ? `${r.paper ? 'Demo perps · devnet' : 'Real perps · mainnet'} · ${!r.markets ? 'any Phoenix market' : r.markets.length === 1 ? `${r.markets[0]} only` : r.markets.join(', ')}` : r.realBets ? 'Polymarket picks · real bets via Jupiter' : 'Polymarket picks'}{r.private && <> · <Lock /> password</>}</div>
             <h1>{r.title}</h1>
           </div>
           {clockFor ? (

@@ -196,6 +196,11 @@ try { db.exec('ALTER TABLE equity ADD COLUMN end_eq REAL'); } catch { /* already
 try { db.exec('ALTER TABLE rooms ADD COLUMN real_bets INTEGER NOT NULL DEFAULT 0'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE rooms ADD COLUMN markets TEXT'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE paper_pos ADD COLUMN lev REAL NOT NULL DEFAULT 10'); } catch { /* already there */ }
+try { db.exec("ALTER TABLE paper_fills ADD COLUMN kind TEXT NOT NULL DEFAULT 'order'"); } catch { /* already there */ }
+try { db.exec('ALTER TABLE paper_fills ADD COLUMN sig TEXT'); } catch { /* already there */ }
+db.exec(`CREATE TABLE IF NOT EXISTS paper_orders (id INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL, wallet TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL, usd REAL NOT NULL, lev REAL NOT NULL, price REAL NOT NULL, tp REAL, sl REAL, sig TEXT, created_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS paper_tpsl (room TEXT NOT NULL, wallet TEXT NOT NULL, symbol TEXT NOT NULL, tp REAL, sl REAL, PRIMARY KEY (room, wallet, symbol));
+CREATE TABLE IF NOT EXISTS paper_pending (nonce TEXT PRIMARY KEY, room TEXT NOT NULL, wallet TEXT NOT NULL, json TEXT NOT NULL, expires_ms INTEGER NOT NULL);`);
 try { db.exec('ALTER TABLE picks ADD COLUMN bet_sig TEXT'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE picks ADD COLUMN usd REAL'); } catch { /* already there */ }
 db.exec('CREATE TABLE IF NOT EXISTS bots (room TEXT NOT NULL, wallet TEXT NOT NULL, PRIMARY KEY (room, wallet))');
@@ -397,7 +402,7 @@ function paperBook(room: string, wallet: string, m: Map<string, number>) {
   return { cash, pos, equity, exposure: pos.reduce((t, p) => t + p.notional, 0), used, free: equity - used };
 }
 /** fill a market order at the mark; `usd` is the notional, signed by side. Closing part or all of a position realises its PnL */
-function paperFill(room: string, wallet: string, round: number, symbol: string, delta: number, price: number, lev = 10) {
+function paperFill(room: string, wallet: string, round: number, symbol: string, delta: number, price: number, lev = 10, kind = 'order', sig: string | null = null) {
   const book = db.prepare('SELECT size, entry FROM paper_pos WHERE room = ? AND wallet = ? AND symbol = ?').get(room, wallet, symbol) as { size: number; entry: number } | undefined;
   let cash = (db.prepare('SELECT cash FROM paper_cash WHERE room = ? AND wallet = ?').get(room, wallet) as { cash: number } | undefined)?.cash ?? PAPER_START;
   const fee = Math.abs(delta) * price * PAPER_FEE;
@@ -412,8 +417,107 @@ function paperFill(room: string, wallet: string, round: number, symbol: string, 
   db.prepare('INSERT INTO paper_cash (room, wallet, cash) VALUES (?, ?, ?) ON CONFLICT (room, wallet) DO UPDATE SET cash = excluded.cash').run(room, wallet, cash);
   if (Math.abs(size * price) < 0.01) db.prepare('DELETE FROM paper_pos WHERE room = ? AND wallet = ? AND symbol = ?').run(room, wallet, symbol);
   else db.prepare('INSERT INTO paper_pos (room, wallet, symbol, size, entry, lev) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (room, wallet, symbol) DO UPDATE SET size = excluded.size, entry = excluded.entry, lev = excluded.lev').run(room, wallet, symbol, size, entry, lev);
-  db.prepare('INSERT INTO paper_fills (room, wallet, round, symbol, size, price, fee, at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(room, wallet, round, symbol, delta, price, fee, Date.now());
+  db.prepare('INSERT INTO paper_fills (room, wallet, round, symbol, size, price, fee, at_ms, kind, sig) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(room, wallet, round, symbol, delta, price, fee, Date.now(), kind, sig);
+  // a closed position takes its take-profit / stop with it
+  if (Math.abs(size * price) < 0.01) db.prepare('DELETE FROM paper_tpsl WHERE room = ? AND wallet = ? AND symbol = ?').run(room, wallet, symbol);
 }
+/** a paper position is liquidated when its loss reaches 90% of its margin */
+export const paperLiq = (entry: number, size: number, lev: number) => (size > 0 ? entry * (1 - 0.9 / lev) : entry * (1 + 0.9 / lev));
+interface PaperReq { act: 'market' | 'limit' | 'close' | 'cancel' | 'tpsl'; symbol: string; side?: 'buy' | 'sell'; usd?: number; lev?: number; price?: number; tp?: number | null; sl?: number | null; id?: number }
+function paperReqOf(b: any): PaperReq | string {
+  const act = String(b.act ?? 'market');
+  if (!['market', 'limit', 'close', 'cancel', 'tpsl'].includes(act)) return 'Unknown order.';
+  const num = (x: unknown) => (x == null || x === '' ? null : Number(x));
+  const q: PaperReq = { act: act as PaperReq['act'], symbol: String(b.symbol ?? ''), side: b.side === 'sell' ? 'sell' : 'buy', usd: Number(b.usd), lev: Math.round(Number(b.leverage ?? b.lev ?? 10)), price: Number(b.price), tp: num(b.tp), sl: num(b.sl), id: Number(b.id) };
+  for (const k of ['tp', 'sl'] as const) if (q[k] != null && !(q[k]! > 0)) return 'Take-profit and stop must be prices above 0.';
+  return q;
+}
+/** everything that must hold for a request, checked when it is built and again when its signed transaction lands */
+async function paperCheck(row: RoomRow, wallet: string, q: PaperReq): Promise<string | null> {
+  const { room: chain, entries } = await chainState(row.pda);
+  const r = syncStart(row, chain);
+  if (!chain || chain.settled || chain.cancelled) return 'The room is over.';
+  const t = now(), k = Math.floor((t - r.start_ts) / r.round_secs);
+  if (t < r.start_ts) return 'Trading opens when the room starts.';
+  if (k >= r.rounds) return 'The room is over.';
+  if (!aliveAfter(entries.map((e) => e.player), roundsOf(r.pda)).includes(wallet)) return 'You are not playing in this room.';
+  const m = await paperMarks();
+  const mark = m.get(q.symbol);
+  if (!mark) return 'Unknown market.';
+  const book = paperBook(r.pda, wallet, m);
+  const held = book.pos.find((x) => x.symbol === q.symbol);
+  if (q.act === 'cancel') return db.prepare('SELECT 1 FROM paper_orders WHERE id = ? AND room = ? AND wallet = ?').get(q.id ?? 0, r.pda, wallet) ? null : 'That order is gone.';
+  if (q.act === 'close') return held ? null : `No position in ${q.symbol}.`;
+  const long = q.act === 'tpsl' ? (held?.size ?? 0) > 0 : q.side === 'buy';
+  const ref = q.act === 'limit' ? q.price! : q.act === 'tpsl' ? mark : mark;
+  if (q.tp != null && !(long ? q.tp > ref : q.tp < ref)) return `Take-profit must be ${long ? 'above' : 'below'} ${q.act === 'limit' ? 'the limit price' : 'the current price'} for a ${long ? 'long' : 'short'}.`;
+  if (q.sl != null && !(long ? q.sl < ref : q.sl > ref)) return `Stop must be ${long ? 'below' : 'above'} ${q.act === 'limit' ? 'the limit price' : 'the current price'} for a ${long ? 'long' : 'short'}.`;
+  if (q.act === 'tpsl') return held ? null : `No position in ${q.symbol}.`;
+  if (!allowed(r, q.symbol)) return `${q.symbol} is not traded in this room.`;
+  const maxLev = (await deskMarkets()).find((x) => x.symbol === q.symbol)?.maxLev ?? 10;
+  if (!(q.lev! >= 1 && q.lev! <= maxLev)) return `Leverage on ${q.symbol} is 1× to ${maxLev}×.`;
+  if (!(q.usd! >= 10 && q.usd! <= 1_000_000)) return 'Order size is $10 or more.';
+  if (q.act === 'limit') {
+    if (!(q.price! > 0)) return 'Set a limit price.';
+    if (q.side === 'buy' ? q.price! >= mark : q.price! <= mark) return `A limit ${q.side === 'buy' ? 'buy goes below' : 'sell goes above'} the current price (${mark}). For an instant fill use Market.`;
+    const resting = (db.prepare('SELECT COUNT(*) n FROM paper_orders WHERE room = ? AND wallet = ?').get(r.pda, wallet) as { n: number }).n;
+    if (resting >= 20) return 'Twenty open orders at most.';
+  }
+  const px = q.act === 'limit' ? q.price! : mark;
+  const delta = (q.side === 'sell' ? -q.usd! : q.usd!) / px;
+  const usedAfter = book.used - (held?.margin ?? 0) + Math.abs(((held?.size ?? 0) + delta) * px) / q.lev!;
+  if (usedAfter > Math.max(0, book.equity) && usedAfter > book.used) return `Not enough margin: this needs $${(q.usd! / q.lev!).toFixed(0)} and $${Math.max(0, book.free).toFixed(0)} is free. Lower the size or raise the leverage.`;
+  return null;
+}
+const setTpSl = (room: string, wallet: string, symbol: string, tp: number | null | undefined, sl: number | null | undefined) =>
+  db.prepare('INSERT INTO paper_tpsl (room, wallet, symbol, tp, sl) VALUES (?, ?, ?, ?, ?) ON CONFLICT (room, wallet, symbol) DO UPDATE SET tp = excluded.tp, sl = excluded.sl').run(room, wallet, symbol, tp ?? null, sl ?? null);
+/** carry out a checked request; `sig` is the devnet transaction the player signed for it */
+async function paperDo(row: RoomRow, wallet: string, q: PaperReq, sig: string): Promise<string> {
+  const k = Math.floor((now() - row.start_ts) / row.round_secs);
+  const m = await paperMarks();
+  const mark = m.get(q.symbol)!;
+  const book = paperBook(row.pda, wallet, m);
+  const held = book.pos.find((x) => x.symbol === q.symbol);
+  db.prepare('INSERT INTO equity (room, round, wallet, start, peak) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING').run(row.pda, k, wallet, book.equity, PAPER_START);
+  liveCache.clear();
+  if (q.act === 'cancel') { db.prepare('DELETE FROM paper_orders WHERE id = ? AND wallet = ?').run(q.id ?? 0, wallet); return 'Order cancelled.'; }
+  if (q.act === 'tpsl') { setTpSl(row.pda, wallet, q.symbol, q.tp, q.sl); return q.tp == null && q.sl == null ? 'Take-profit and stop removed.' : 'Take-profit and stop saved.'; }
+  if (q.act === 'close') { paperFill(row.pda, wallet, k, q.symbol, -held!.size, mark, held!.lev, 'order', sig); return `Closed ${q.symbol} at ${mark}.`; }
+  if (q.act === 'limit') {
+    db.prepare('INSERT INTO paper_orders (room, wallet, symbol, side, usd, lev, price, tp, sl, sig, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(row.pda, wallet, q.symbol, q.side!, q.usd!, q.lev!, q.price!, q.tp ?? null, q.sl ?? null, sig, Date.now());
+    return `Limit ${q.side === 'buy' ? 'buy' : 'sell'} placed at ${q.price}.`;
+  }
+  paperFill(row.pda, wallet, k, q.symbol, (q.side === 'sell' ? -q.usd! : q.usd!) / mark, mark, q.lev!, 'order', sig);
+  if (q.tp != null || q.sl != null) setTpSl(row.pda, wallet, q.symbol, q.tp, q.sl);
+  return `Filled at ${mark}.`;
+}
+/** resting limits, take-profits, stops and liquidations, checked against Phoenix prices every few seconds */
+function paperTriggers(room: RoomRow, w: string, k: number, m: Map<string, number>) {
+  for (const o of db.prepare('SELECT * FROM paper_orders WHERE room = ? AND wallet = ?').all(room.pda, w) as any[]) {
+    const mark = m.get(o.symbol);
+    if (!mark || !(o.side === 'buy' ? mark <= o.price : mark >= o.price)) continue;
+    db.prepare('DELETE FROM paper_orders WHERE id = ?').run(o.id);
+    const book = paperBook(room.pda, w, m), held = book.pos.find((x) => x.symbol === o.symbol);
+    const delta = (o.side === 'sell' ? -o.usd : o.usd) / o.price;
+    const usedAfter = book.used - (held?.margin ?? 0) + Math.abs(((held?.size ?? 0) + delta) * o.price) / o.lev;
+    if (usedAfter > Math.max(0, book.equity) && usedAfter > book.used) continue; // no longer fits: dropped
+    paperFill(room.pda, w, k, o.symbol, delta, o.price, o.lev, 'limit', o.sig);
+    if (o.tp != null || o.sl != null) setTpSl(room.pda, w, o.symbol, o.tp, o.sl);
+  }
+  const book = paperBook(room.pda, w, m);
+  for (const p of book.pos) {
+    const mark = m.get(p.symbol);
+    if (!mark) continue;
+    const long = p.size > 0;
+    const ts = db.prepare('SELECT tp, sl FROM paper_tpsl WHERE room = ? AND wallet = ? AND symbol = ?').get(room.pda, w, p.symbol) as { tp: number | null; sl: number | null } | undefined;
+    const liq = paperLiq(p.entry, p.size, p.lev);
+    const kind = (long ? mark <= liq : mark >= liq) ? 'liq'
+      : ts?.sl != null && (long ? mark <= ts.sl : mark >= ts.sl) ? 'sl'
+      : ts?.tp != null && (long ? mark >= ts.tp : mark <= ts.tp) ? 'tp' : null;
+    if (kind) paperFill(room.pda, w, k, p.symbol, -p.size, mark, p.lev, kind);
+  }
+}
+
 /** equity at each round's start and end, taken by the clock (every few seconds) so a round is judged on exactly its own time */
 async function paperSnapshots() {
   const t = now();
@@ -434,6 +538,7 @@ async function paperSnapshots() {
     const cur = Math.floor((t - room.start_ts) / room.round_secs);
     for (const w of alive) {
       if (cur < room.rounds) db.prepare('INSERT INTO equity (room, round, wallet, start, peak) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING').run(room.pda, cur, w, paperBook(room.pda, w, m).equity, PAPER_START);
+      if (cur < room.rounds) paperTriggers(room, w, cur, m);
       // close the previous round's book at its end
       for (let k = 0; k < Math.min(cur, room.rounds); k++) {
         const e = db.prepare('SELECT end_eq FROM equity WHERE room = ? AND round = ? AND wallet = ?').get(room.pda, k, w) as { end_eq: number | null } | undefined;
@@ -448,7 +553,7 @@ async function scorePaper(room: RoomRow, round: number, alive: string[], final: 
     const e = db.prepare('SELECT start, end_eq FROM equity WHERE room = ? AND round = ? AND wallet = ?').get(room.pda, round, w) as { start: number | null; end_eq: number | null } | undefined;
     const start = e?.start ?? PAPER_START;
     const end = final ? (e?.end_eq ?? start) : paperBook(room.pda, w, m).equity;
-    const trades = (db.prepare('SELECT COUNT(*) n FROM paper_fills WHERE room = ? AND wallet = ? AND round = ?').get(room.pda, w, round) as { n: number }).n;
+    const trades = (db.prepare("SELECT COUNT(*) n FROM paper_fills WHERE room = ? AND wallet = ? AND round = ? AND kind != 'liq'").get(room.pda, w, round) as { n: number }).n;
     return { wallet: w, out: false, pnl: end - start, base: start, pct: ((end - start) / start) * 100, trades };
   });
 }
@@ -646,6 +751,7 @@ function feePayerOf(raw: Buffer): string | null {
   if (cu16() < 1) return null;
   return dec.decode(raw.subarray(o, o + 32)) as string;
 }
+const MEMO = address('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr');
 const isKey = (s: unknown): s is string => typeof s === 'string' && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s);
 function verifySig(pubkey: string, message: string, sigB64: string) {
   const key = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(enc.encode(address(pubkey)))]), format: 'der', type: 'spki' });
@@ -711,8 +817,11 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const w = url.searchParams.get('wallet');
       if (!isKey(w)) return ok({ markets });
       const book = paperBook(row.pda, w, m);
-      const fills = db.prepare('SELECT symbol, size, price, fee, round, at_ms FROM paper_fills WHERE room = ? AND wallet = ? ORDER BY id DESC LIMIT 30').all(row.pda, w);
-      return ok({ markets, ...book, start: PAPER_START, maxLeverage: PAPER_LEVERAGE, fills });
+      const fills = db.prepare('SELECT symbol, size, price, fee, round, at_ms, kind, sig FROM paper_fills WHERE room = ? AND wallet = ? ORDER BY id DESC LIMIT 50').all(row.pda, w);
+      const orders = db.prepare('SELECT id, symbol, side, usd, lev, price, tp, sl, sig, created_ms FROM paper_orders WHERE room = ? AND wallet = ? ORDER BY id DESC').all(row.pda, w);
+      const tpsl = Object.fromEntries((db.prepare('SELECT symbol, tp, sl FROM paper_tpsl WHERE room = ? AND wallet = ?').all(row.pda, w) as { symbol: string; tp: number | null; sl: number | null }[]).map((x) => [x.symbol, { tp: x.tp, sl: x.sl }]));
+      const pos = book.pos.map((x) => ({ ...x, liq: paperLiq(x.entry, x.size, x.lev), tp: tpsl[x.symbol]?.tp ?? null, sl: tpsl[x.symbol]?.sl ?? null }));
+      return ok({ markets, ...book, pos, start: PAPER_START, fills, orders });
     }
     const mk = /^\/api\/arena\/markets\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(p);
     if (mk) {
@@ -775,7 +884,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
         const acct = await phoenixAccount(b.wallet);
         if (!acct.registered) return bad('Create your Phoenix account first (one signature, Phoenix pays for it).');
         if (acct.crossCollateral < usd / lev) return bad(`This order needs $${(usd / lev).toFixed(2)} of margin and $${acct.crossCollateral.toFixed(2)} is free on Phoenix. Deposit USDC on Phoenix first.`);
-        return ok(await phoenixHedgeIxs({ authority: b.wallet, symbol, side: b.side === 'sell' ? 'sell' : 'buy', quantity: usd / mark, collateral: usd / lev, leverage: lev }));
+        return ok(await phoenixHedgeIxs({ authority: b.wallet, symbol, side: b.side === 'sell' ? 'sell' : 'buy', quantity: usd / mark, collateral: usd / lev, leverage: lev, takeProfit: Number(b.tp) > 0 ? Number(b.tp) : undefined, stopLoss: Number(b.sl) > 0 ? Number(b.sl) : undefined }));
       }
       if (p === '/api/arena/real/close') return ok(await phoenixCloseIxs(b.wallet, String(b.symbol ?? ''), Number.isInteger(b.subaccount) ? b.subaccount : undefined));
       // send: the player's own signed transaction, paid by the player; we only broadcast it and remember it for this room
@@ -862,44 +971,41 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       }
     }
 
+    // paper trading on devnet: every action is a memo transaction the player signs; Opposite pays the fee
+    if (p === '/api/arena/paper/build') {
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
+      const row = isKey(b.room) ? roomRow(b.room) : undefined;
+      if (!row?.paper) return bad('No such paper room.', 404);
+      const q = paperReqOf(b);
+      if (typeof q === 'string') return bad(q);
+      const why = await paperCheck(row, b.wallet, q);
+      if (why) return bad(why);
+      const nonce = randomBytes(8).toString('hex');
+      const what = q.act === 'market' ? `${q.side === 'buy' ? 'Long' : 'Short'} ${q.symbol} $${q.usd} at ${q.lev}x` : q.act === 'limit' ? `Limit ${q.side} ${q.symbol} $${q.usd} at ${q.price}, ${q.lev}x` : q.act === 'close' ? `Close ${q.symbol}` : q.act === 'cancel' ? `Cancel order ${q.id}` : `${q.symbol} take-profit ${q.tp ?? 'none'}, stop ${q.sl ?? 'none'}`;
+      const memo = `Opposite paper trade ${nonce}: ${what}${q.act !== 'close' && q.act !== 'cancel' && q.act !== 'tpsl' && (q.tp || q.sl) ? `, TP ${q.tp ?? '-'} SL ${q.sl ?? '-'}` : ''}. Virtual dollars on devnet.`;
+      const tx = await build([ix(MEMO, [[address(b.wallet), AccountRole.READONLY_SIGNER]], new TextEncoder().encode(memo))]);
+      db.prepare('DELETE FROM paper_pending WHERE expires_ms < ?').run(Date.now());
+      db.prepare('INSERT INTO paper_pending (nonce, room, wallet, json, expires_ms) VALUES (?, ?, ?, ?, ?)').run(nonce, row.pda, b.wallet, JSON.stringify(q), Date.now() + 120_000);
+      return ok({ tx, nonce, what });
+    }
     if (p === '/api/arena/paper/order') {
-      const sess = db.prepare('SELECT wallet, expires_ms FROM chat_sessions WHERE token = ?').get(String(req.headers['x-arena-token'] ?? '')) as { wallet: string; expires_ms: number } | undefined;
-      if (!sess || sess.expires_ms < Date.now()) return bad('Sign in to trade.', 401);
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
       const row0 = isKey(b.room) ? roomRow(b.room) : undefined;
       if (!row0?.paper) return bad('No such paper room.', 404);
-      const { room: chain, entries } = await chainState(row0.pda);
+      const pend = db.prepare('SELECT json, expires_ms FROM paper_pending WHERE nonce = ? AND room = ? AND wallet = ?').get(String(b.nonce ?? ''), row0.pda, b.wallet) as { json: string; expires_ms: number } | undefined;
+      if (!pend || pend.expires_ms < Date.now()) return bad('That order expired. Place it again.');
+      const raw = Buffer.from(String(b.tx ?? ''), 'base64');
+      if (raw.length < 100 || raw.length > 1232 || feePayerOf(raw) !== (await resolverKey()).address || !raw.includes(Buffer.from(String(b.nonce)))) return bad('This is not the transaction built for that order.');
+      db.prepare('DELETE FROM paper_pending WHERE nonce = ?').run(String(b.nonce));
+      const q = JSON.parse(pend.json) as PaperReq;
+      // the chain checks the player's signature: an unsigned or forged transaction never lands
+      const sig = await sendRaw(raw.toString('base64'));
+      const { room: chain } = await chainState(row0.pda);
       const row = syncStart(row0, chain);
-      if (!chain || chain.settled || chain.cancelled) return bad('The room is over.');
-      const t = now();
-      const k = Math.floor((t - row.start_ts) / row.round_secs);
-      if (t < row.start_ts) return bad('Trading opens when the room starts.');
-      if (k >= row.rounds) return bad('The room is over.');
-      if (!aliveAfter(entries.map((e) => e.player), roundsOf(row.pda)).includes(sess.wallet)) return bad('You are not playing in this room.', 403);
-      const m = await paperMarks();
-      const symbol = String(b.symbol ?? '');
-      const price = m.get(symbol);
-      if (!price) return bad('Unknown market.');
-      if (!b.close && !allowed(row, symbol)) return bad(`${symbol} is not traded in this room.`);
-      const book = paperBook(row.pda, sess.wallet, m);
-      const maxLev = (await deskMarkets()).find((x) => x.symbol === symbol)?.maxLev ?? 10;
-      const lev = b.close ? (book.pos.find((x) => x.symbol === symbol)?.lev ?? 10) : Math.round(Number(b.leverage ?? 10));
-      if (!(lev >= 1 && lev <= maxLev)) return bad(`Leverage on ${symbol} is 1× to ${maxLev}×.`);
-      const held = book.pos.find((x) => x.symbol === symbol);
-      let delta: number;
-      if (b.close) { if (!held) return bad('No position in ' + symbol + '.'); delta = -held.size; }
-      else {
-        const usd = Number(b.usd);
-        if (!(usd >= 10 && usd <= 1_000_000)) return bad('Order size is $10 or more.');
-        delta = (b.side === 'sell' ? -usd : usd) / price;
-        // margin: every position holds notional / its leverage; growing one must fit in the equity
-        const usedAfter = book.used - (held?.margin ?? 0) + Math.abs(((held?.size ?? 0) + delta) * price) / lev;
-        if (usedAfter > Math.max(0, book.equity) && usedAfter > book.used) return bad(`Not enough margin: this needs $${(usd / lev).toFixed(0)} and $${Math.max(0, book.free).toFixed(0)} is free. Lower the size or raise the leverage.`);
-      }
-      // the round's opening equity, if the clock snapshot hasn't caught it yet
-      db.prepare('INSERT INTO equity (room, round, wallet, start, peak) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING').run(row.pda, k, sess.wallet, book.equity, PAPER_START);
-      paperFill(row.pda, sess.wallet, k, symbol, delta, price, lev);
-      liveCache.clear();
-      return ok({ price, ...paperBook(row.pda, sess.wallet, m) });
+      const why = await paperCheck(row, b.wallet, q);
+      if (why) return bad(`Recorded on devnet but not filled: ${why}`);
+      const msg = await paperDo(row, b.wallet, q, sig);
+      return ok({ signature: sig, message: msg });
     }
 
     // ---- chat: sign a plain message once (not a transaction), then post with the token ----

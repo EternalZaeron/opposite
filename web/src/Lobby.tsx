@@ -9,7 +9,7 @@ type Show = 'upcoming' | 'running' | 'finished';
 export const STATE: Record<Room['status'], string> = {
   open: 'Registering', live: 'Running', ending: 'Paying out', settled: 'Finished', cancelled: 'Cancelled', void: 'Did not start', pending: 'Starting',
 };
-export const gameName = (m: Room['mode'], paper = false, realBets = false) => (m === 'trading' ? (paper ? 'Paper perps' : 'Perps') : realBets ? 'Real picks' : 'Picks');
+export const gameName = (m: Room['mode'], paper = false, realBets = false) => (m === 'trading' ? (paper ? 'Demo perps' : 'Real perps') : realBets ? 'Real picks' : 'Picks');
 
 export function Lobby({ wallet }: { wallet: WalletState }) {
   const [data, reload] = usePoll<{ rooms: Room[] }>('/api/arena/rooms', 15_000);
@@ -199,7 +199,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
           {(
             <div className="fl span2"><span>Money</span>
               <div className="seg">
-                <button className={f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: true })}>{f.mode === 'trading' ? 'Paper: virtual $10,000 each' : 'Free picks: no stake'}</button>
+                <button className={f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: true })}>{f.mode === 'trading' ? 'Demo: devnet, virtual $10,000' : 'Free picks: no stake'}</button>
                 <button className={!f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: false })}>{f.mode === 'trading' ? 'Real: Phoenix perps, your own USDC' : 'Real bets: USDC via Jupiter'}</button>
               </div>
             </div>
@@ -237,7 +237,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
         </div>
         <p className="fnote">
           {f.mode === 'trading'
-            ? f.paper ? 'Everyone gets a virtual $10,000 and trades perps here at Phoenix live prices, up to 10×. Each round, players are ranked by the change in their equity over that round. No trade in a round means out. The bottom half is out. Only the buy-in is real money.' : 'Real money: players trade Phoenix perps from the room with their own USDC, and only orders placed in the room count. Each round, players are ranked by the result of those orders over exactly that round, closed and open, less fees, against the most their Phoenix account held. No trade in a round means out. The bottom half is out.'
+            ? f.paper ? 'Demo on devnet: everyone gets a virtual $10,000 and trades perps here at Phoenix live prices, with market and limit orders, take-profit, stop and leverage up to each market’s max. Every order is a devnet transaction the player signs. Each round, players are ranked by the change in their equity over that round. No trade in a round means out. The bottom half is out.' : 'Real money: players trade Phoenix perps from the room with their own USDC, and only orders placed in the room count. Each round, players are ranked by the result of those orders over exactly that round, closed and open, less fees, against the most their Phoenix account held. No trade in a round means out. The bottom half is out.'
             : f.paper ? 'Before each round, every player picks a side of a Polymarket market that ends inside it. A pick is free: only the buy-in is money. A wrong pick or no pick means out. If everyone misses, everyone stays.' : 'Real bets: before each round, every player buys a side of a Polymarket market that ends inside it, with their own USDC through Jupiter (from $5). The bet only counts once it has landed on Solana, and you keep what it pays. A wrong pick or no pick means out. If everyone misses, everyone stays.'}
           {' '}With every seat taken the prize pool is <b className="num">{money(pool)}</b>.
         </p>
