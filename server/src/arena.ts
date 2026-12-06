@@ -28,7 +28,10 @@ import {
   pipe, createTransactionMessage, setTransactionMessageFeePayer, setTransactionMessageLifetimeUsingBlockhash, appendTransactionMessageInstructions,
   compileTransaction, partiallySignTransaction, getBase64EncodedWireTransaction, AccountRole, type Address, type KeyPairSigner,
 } from '@solana/kit';
-import { phoenixFills, pmLivePrice, pmMarket, pmMarkets } from './sources.ts';
+import { phoenixFills, pmLivePrice, pmMarket, pmMarkets, type PmMarket } from './sources.ts';
+/** a picks room's markets: any, or only one kind (live = sports games already being played) */
+const catOk = (row: { pick_cat: string | null }, m: PmMarket) => !row.pick_cat || m.kinds.includes(row.pick_cat as PmMarket['kinds'][number]);
+const CAT_NAME: Record<string, string> = { crypto: 'crypto', sports: 'sports', live: 'live sports' };
 
 const DIR = fileURLToPath(new URL('../.cache/', import.meta.url));
 mkdirSync(DIR, { recursive: true });
@@ -220,8 +223,9 @@ try { db.exec("ALTER TABLE paper_fills ADD COLUMN kind TEXT NOT NULL DEFAULT 'or
 try { db.exec('ALTER TABLE paper_fills ADD COLUMN sig TEXT'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE picks ADD COLUMN salt TEXT'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE rooms ADD COLUMN unlisted INTEGER NOT NULL DEFAULT 0'); } catch { /* already there */ }
+try { db.exec('ALTER TABLE rooms ADD COLUMN pick_cat TEXT'); } catch { /* already there */ }
 db.exec('CREATE TABLE IF NOT EXISTS pick_keys (room TEXT NOT NULL, wallet TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (room, wallet))');
-interface RoomRow { markets: string | null; real_bets: number; paper: number; host_start: number; pda: string; id: string; creator: string; title: string; mode: number; entry: number; max_players: number; private: number; pass: string | null; start_ts: number; round_secs: number; rounds: number; end_ts: number; created_ms: number; settle_sig: string | null; results_hash: string | null }
+interface RoomRow { pick_cat: string | null; markets: string | null; real_bets: number; paper: number; host_start: number; pda: string; id: string; creator: string; title: string; mode: number; entry: number; max_players: number; private: number; pass: string | null; start_ts: number; round_secs: number; rounds: number; end_ts: number; created_ms: number; settle_sig: string | null; results_hash: string | null }
 /** real-money rooms (Phoenix perps on mainnet, Jupiter bets): off unless REAL_MODE=1 */
 const REAL_MODE = process.env.REAL_MODE === '1';
 const roomRow = (pda: string) => db.prepare('SELECT * FROM rooms WHERE pda = ?').get(pda) as RoomRow | undefined;
@@ -822,7 +826,7 @@ async function roomView(row0: RoomRow, viewer?: string, pickKey?: string) {
   const c0 = row.start_ts + kc * row.round_secs;
   return {
     pda: row.pda, title: row.title, mode: row.mode === 0 ? 'trading' : 'picks', entry: row.entry, maxPlayers: row.max_players, private: !!row.private,
-    startTs: row.start_ts, hostStart: !!row.host_start, paper: !!row.paper, realBets: !!row.real_bets, markets: roomMarkets(row), roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
+    startTs: row.start_ts, hostStart: !!row.host_start, paper: !!row.paper, realBets: !!row.real_bets, markets: roomMarkets(row), category: row.pick_cat, roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
     players: entries.map((e) => ({ wallet: e.player, claimed: e.claimed, alive: alive.includes(e.player), ...(db.prepare('SELECT 1 FROM bots WHERE room = ? AND wallet = ?').get(row.pda, e.player) ? { bot: true } : {}) })),
     pot: chain ? chain.entryFee * chain.players : 0, round: t >= row.end_ts ? Math.min(k, row.rounds) : kc, roundStart: c0, roundEnd: c0 + row.round_secs,
     results: rounds, live, winners: chain?.winners ?? [], amounts: chain?.amounts ?? [], payout: chain?.payout ?? [], settleDeadline: chain?.settleDeadline ?? null,
@@ -933,7 +937,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
           .map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, yes: m.yesLabel ?? 'Yes', no: m.noLabel ?? 'No', closeTime: m.closeTime, icon: m.icon, category: m.category }));
         return ok({ round: k, roundStart: r0, roundEnd: r1, markets: list, real: true });
       }
-      const list = pmMarkets().filter((m) => m.closeTime / 1000 > Math.max(r0, now()) && m.closeTime / 1000 <= r1 && m.yesPrice != null && m.yesPrice >= 0.05 && m.yesPrice <= 0.95)
+      const list = pmMarkets().filter((m) => m.closeTime / 1000 > Math.max(r0, now()) && m.closeTime / 1000 <= r1 && m.yesPrice != null && m.yesPrice >= 0.05 && m.yesPrice <= 0.95 && catOk(row, m))
         .slice(0, 150)
         .map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, yes: m.yesLabel ?? 'Yes', no: m.noLabel ?? 'No', closeTime: m.closeTime, icon: m.icon, category: m.category, yesPrice: m.yesPrice }));
       return ok({ round: k, roundStart: r0, roundEnd: r1, markets: list });
@@ -1188,6 +1192,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       // demo unless real money is asked for explicitly (and switched on)
       const paper = mode === 0 && !(REAL_MODE && b.paper === false);
       const realBets = mode === 1 && REAL_MODE && b.paper === false;
+      const pickCat = mode === 1 && ['crypto', 'sports', 'live'].includes(String(b.category)) ? String(b.category) : null;
       if (limited(`create:${ipOf(req)}`, 15, 3_600_000) || limited(`create:${b.wallet}`, 15, 3_600_000)) return bad('Too many rooms created in the last hour. Try again later.', 429);
       if ((db.prepare('SELECT COUNT(*) n FROM rooms WHERE creator = ? AND settle_sig IS NULL AND end_ts > ?').get(b.wallet, now()) as { n: number }).n >= 10) return bad('You have 10 rooms open already. Let some finish first.');
       let marketsJson: string | null = null;
@@ -1220,8 +1225,8 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
         [r.address, AccountRole.WRITABLE_SIGNER], [address(b.wallet), AccountRole.READONLY_SIGNER], [mint, AccountRole.READONLY], [roomA, AccountRole.WRITABLE],
         [await vaultPda(roomA), AccountRole.WRITABLE], [TOKEN, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY],
       ], u8s(disc('create_room'), args))]);
-      db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms, host_start, paper, real_bets, markets, unlisted)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(roomA, id.toString(), b.wallet, title, mode, entry, maxPlayers, pass ? 1 : 0, pass ? hashPass(pass) : null, startTs, roundSecs, rounds, endTs, Date.now(), hostStart ? 1 : 0, paper ? 1 : 0, realBets ? 1 : 0, marketsJson, b.unlisted === true ? 1 : 0);
+      db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms, host_start, paper, real_bets, markets, unlisted, pick_cat)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(roomA, id.toString(), b.wallet, title, mode, entry, maxPlayers, pass ? 1 : 0, pass ? hashPass(pass) : null, startTs, roundSecs, rounds, endTs, Date.now(), hostStart ? 1 : 0, paper ? 1 : 0, realBets ? 1 : 0, marketsJson, b.unlisted === true ? 1 : 0, pickCat);
       return ok({ tx, room: roomA });
     }
 
@@ -1320,6 +1325,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
         const m = pmMarket(market);
         if (!m) return 'That market is not open on Polymarket.';
         if (!(m.closeTime && m.closeTime / 1000 > Math.max(r0, now()) && m.closeTime / 1000 <= r1)) return 'Pick a market that ends during this round.';
+        if (!catOk(row, m)) return `This room plays ${CAT_NAME[row.pick_cat!]} markets only.`;
         return { k, m };
       };
       if (p === '/api/arena/pick/build') {

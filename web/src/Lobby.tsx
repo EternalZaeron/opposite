@@ -103,7 +103,7 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
               <button key={r.pda} id={`row-${r.pda}`} className={`grow-r${picked?.pda === r.pda ? ' sel' : ''}`} onClick={() => setSel(r.pda)} onDoubleClick={() => (location.hash = `#/room/${r.pda}`)}>
                 <span className="num">{r.status === 'open' && r.hostStart ? <span className="muted">Host starts</span> : r.status === 'open' ? startLabel(r.startTs) : r.status === 'live' ? <span className="live">Live</span> : startLabel(r.startTs)}</span>
                 <span className="g-name">{r.private && <Lock />}{r.title}{me && <span className="you">in</span>}</span>
-                <span className="muted">{gameName(r.mode, r.paper, r.realBets)} · {r.rounds}×{len(r.roundSecs)}</span>
+                <span className="muted">{gameName(r.mode, r.paper, r.realBets)}{r.category ? ` · ${r.category === 'live' ? 'live sports' : r.category}` : ''} · {r.rounds}×{len(r.roundSecs)}</span>
                 <span className="r num">{money(r.entry)}</span>
                 <span className="r num prize">{money(r.pot)}</span>
                 <span className="r num">{r.status === 'open' ? `${r.players.length}/${r.maxPlayers}` : `${alive}/${r.players.length}`}</span>
@@ -165,7 +165,7 @@ function Peek({ r, wallet, now }: { r: Room; wallet: WalletState; now: number })
 
 function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose: () => void; onDone: (pda: string) => void }) {
   const [made, setMade] = useState<string | null>(null);
-  const [f, setF] = useState({ title: '', mode: 'trading' as 'trading' | 'picks', entry: 10, maxPlayers: 9, roundMins: 30, rounds: 3, startInMins: 15, password: '', payout: 'top3', paper: true, anyMarket: true, markets: [] as string[] });
+  const [f, setF] = useState({ title: '', mode: 'trading' as 'trading' | 'picks', entry: 10, maxPlayers: 9, roundMins: 30, rounds: 3, startInMins: 15, password: '', payout: 'top3', paper: true, anyMarket: true, markets: [] as string[], category: '' as '' | 'crypto' | 'sports' | 'live' });
   const [mq, setMq] = useState('');
   const [dm] = usePoll<{ markets: DeskMarket[] }>(f.mode === 'trading' ? '/api/arena/desk/markets' : null, 60_000);
   const [busy, setBusy] = useState(false);
@@ -203,6 +203,15 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
                 <button className={f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: true })}>{f.mode === 'trading' ? 'Demo: devnet, virtual $10,000' : 'Demo bets: devnet, virtual stakes'}</button>
                 <button className={!f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: false })}>{f.mode === 'trading' ? 'Real: Phoenix perps, your own USDC' : 'Real bets: USDC via Jupiter'}</button>
               </div>
+            </div>
+          )}
+          {f.mode === 'picks' && (
+            <div className="fl span2"><span>Markets</span>
+              <div className="seg">
+                {([['', 'Any'], ['crypto', 'Crypto'], ['sports', 'Sports'], ['live', 'Live sports']] as const).map(([v, t]) => <button key={v} className={f.category === v ? 'on' : ''} onClick={() => setF({ ...f, category: v })}>{t}</button>)}
+              </div>
+              {f.category === 'live' && <span className="faint">Games already being played when you pick. Short rounds (1–3 hours) fit best.</span>}
+              {f.category === 'crypto' && <span className="faint">Most crypto markets end daily or weekly: a round of a day or longer finds the most.</span>}
             </div>
           )}
           {f.mode === 'trading' && (
@@ -248,7 +257,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
           {made ? <button className="btn gold" onClick={() => onDone(made)}>Open the room</button> : <button className="btn gold" disabled={busy || !wallet.pubkey || !!problem} onClick={async () => {
             setBusy(true); setErr(null);
             try {
-              const r = await signAndSend(wallet, '/api/arena/create', { ...f, markets: f.mode === 'trading' && !f.anyMarket ? f.markets : undefined });
+              const r = await signAndSend(wallet, '/api/arena/create', { ...f, markets: f.mode === 'trading' && !f.anyMarket ? f.markets : undefined, category: f.mode === 'picks' && f.category ? f.category : undefined });
               // the creator plays too: a second signature pays their own buy-in
               try { await signAndSend(wallet, '/api/arena/join', { room: r.room, password: f.password }); onDone(r.room!); }
               catch (e) { setMade(r.room!); setErr(`The room is created, but you don’t have a seat yet: ${(e as Error).message} You can join from the room.`); }

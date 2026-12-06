@@ -21,9 +21,19 @@ export async function phoenixFills(wallet: string): Promise<PhoenixFill[]> {
   return v;
 }
 
-export interface PmMarket { marketId: string; eventTitle: string; title: string; yesLabel: string; noLabel: string; closeTime: number; icon?: string; category: string; volume: number; /** Polymarket's price of the first outcome, 0..1 */ yesPrice: number | null }
+export interface PmMarket { marketId: string; eventTitle: string; title: string; yesLabel: string; noLabel: string; closeTime: number; icon?: string; category: string; volume: number; /** Polymarket's price of the first outcome, 0..1 */ yesPrice: number | null; /** crypto, sports; live = the game is being played right now */ kinds: PickCat[] }
+export type PickCat = 'crypto' | 'sports' | 'live';
+const CRYPTO = /\b(bitcoin|btc|ethereum|eth|solana|sol|xrp|ripple|dogecoin|doge|crypto|bnb|hyperliquid|hype|cardano|ada|litecoin|ltc|memecoin|stablecoin|microstrategy)\b/i;
 let markets = new Map<string, PmMarket>();
 
+/** sports (and esports) games carry a game id or a market type; crypto shows in its series or its question */
+function kindsOf(m: any, ev: any): PickCat[] {
+  const k: PickCat[] = [];
+  const sports = !!(m.sportsMarketType || m.gameStartTime || ev?.gameId);
+  if (sports) { k.push('sports'); if (ev?.live === true && ev?.ended !== true) k.push('live'); }
+  else if (CRYPTO.test(`${ev?.seriesSlug ?? ''} ${m.seriesSlug ?? ''} ${ev?.title ?? ''} ${m.question ?? ''}`)) k.push('crypto');
+  return k;
+}
 async function refresh() {
   const next = new Map<string, PmMarket>();
   const from = new Date().toISOString(), to = new Date(Date.now() + 8 * 86400_000).toISOString();
@@ -41,6 +51,7 @@ async function refresh() {
       next.set(`POLY-${m.id}`, {
         marketId: `POLY-${m.id}`, eventTitle: ev?.title ?? m.question, title: m.groupItemTitle || m.question, yesLabel: outs[0], noLabel: outs[1],
         closeTime: Date.parse(m.endDate), icon: m.icon || m.image || undefined, category: ev?.category ?? m.category ?? '', volume: Number(m.volume24hr) || 0, yesPrice: px[0] > 0 && px[0] < 1 ? px[0] : null,
+        kinds: kindsOf(m, ev),
       });
     }
     if (rows.length < 500) break;
@@ -49,7 +60,7 @@ async function refresh() {
 }
 
 export function startSources() {
-  const loop = () => refresh().catch((e) => console.warn('polymarket', (e as Error).message)).finally(() => setTimeout(loop, 10 * 60_000));
+  const loop = () => refresh().catch((e) => console.warn('polymarket', (e as Error).message)).finally(() => setTimeout(loop, 3 * 60_000));
   loop();
 }
 export const pmMarket = (id: string) => markets.get(id);
