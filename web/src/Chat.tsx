@@ -16,6 +16,7 @@ export function Chat({ room, wallet }: { room: Room; wallet: WalletState }) {
   const [busy, setBusy] = useState(false);
   const list = useRef<HTMLDivElement>(null);
   const lastId = useRef(0);
+  const pull = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => { setToken(wallet.pubkey ? readToken(wallet.pubkey) : null); }, [wallet.pubkey]);
   useEffect(() => {
@@ -30,11 +31,12 @@ export function Chat({ room, wallet }: { room: Room; wallet: WalletState }) {
         setMsgs((m) => [...m, ...d.messages].slice(-300));
       } catch { /* next tick */ }
     };
+    pull.current = go;
     go();
-    const t = setInterval(go, 3000);
+    const t = setInterval(go, 1500);
     return () => { live = false; clearInterval(t); };
   }, [room.pda]);
-  useEffect(() => { const el = list.current; if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 120) el.scrollTop = el.scrollHeight; }, [msgs]);
+  useEffect(() => { const el = list.current; if (el && msgs[msgs.length - 1]?.wallet === wallet.pubkey) { el.scrollTop = el.scrollHeight; return; } if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 120) el.scrollTop = el.scrollHeight; }, [msgs]);
 
   const signIn = async () => {
     if (!wallet.pubkey) { wallet.connect(); return; }
@@ -51,8 +53,9 @@ export function Chat({ room, wallet }: { room: Room; wallet: WalletState }) {
     const body = text.trim();
     if (!body || !token || !wallet.pubkey) return;
     setErr(null);
-    try { await post(`/api/arena/chat/${room.pda}`, { body }, { 'x-arena-token': token }); setText(''); }
-    catch (e) { const m = (e as Error).message; if (/Sign in/.test(m)) { saveToken(wallet.pubkey, null); setToken(null); } setErr(m); }
+    setText('');
+    try { await post(`/api/arena/chat/${room.pda}`, { body }, { 'x-arena-token': token }); await pull.current(); }
+    catch (e) { setText(body); const m = (e as Error).message; if (/Sign in/.test(m)) { saveToken(wallet.pubkey, null); setToken(null); } setErr(m); }
   };
   const players = new Set(room.players.map((p) => p.wallet));
   const alive = new Set(room.players.filter((p) => p.alive).map((p) => p.wallet));

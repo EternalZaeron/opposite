@@ -73,7 +73,7 @@ button { cursor: pointer; }
 
 /* ---------- lobby hero: the banner's wave ---------- */
 .hero { position: relative; overflow: hidden; border-bottom: 1px solid var(--line); background: var(--bg); }
-.hero::before { content: ''; position: absolute; inset: 0; background: url(/brand/wave.jpg) right 40% / auto 150% no-repeat; opacity: .9; }
+.hero::before { content: ''; position: absolute; inset: 0; background: url(/brand/wave.jpg) right 40% / cover no-repeat; }
 .hero::after { content: ''; position: absolute; inset: 0; background: linear-gradient(90deg, #0d1013 0%, #0d1013 34%, rgba(13,16,19,.75) 52%, rgba(13,16,19,.15) 78%, rgba(13,16,19,.05) 100%), linear-gradient(0deg, #0d1013 0%, rgba(13,16,19,0) 30%); }
 .hero-in { position: relative; z-index: 1; padding: 44px 28px 36px; max-width: 760px; }
 .hero h1 { margin: 0; font-size: 44px; line-height: 1.04; font-weight: 600; letter-spacing: -.035em; }
@@ -185,8 +185,8 @@ button { cursor: pointer; }
 .room-main { padding: 0 0 40px; display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .room-main > :not(.room-top) { margin: 0 24px; }
 .room-top { position: relative; overflow: hidden; border-bottom: 1px solid var(--line-soft); padding: 16px 24px 24px; }
-.room-top::before { content: ''; position: absolute; inset: 0; background: url(/brand/wave.jpg) right 50% / auto 190% no-repeat; }
-.room-top::after { content: ''; position: absolute; inset: 0; background: linear-gradient(90deg, #0d1013 0%, #0d1013 30%, rgba(13,16,19,.7) 55%, rgba(13,16,19,.35) 100%); }
+.room-top::before { content: ''; position: absolute; inset: 0; background: url(/brand/wave.jpg) right 45% / 72% auto no-repeat; }
+.room-top::after { content: ''; position: absolute; inset: 0; background: linear-gradient(90deg, #0d1013 0%, #0d1013 30%, rgba(13,16,19,.55) 52%, rgba(13,16,19,.1) 80%, rgba(13,16,19,0) 100%); }
 .room-top > * { position: relative; z-index: 1; }
 .back { color: var(--muted); font-size: 13px; text-decoration: none; }
 .back:hover { color: var(--text); }
