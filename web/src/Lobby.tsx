@@ -1,0 +1,199 @@
+import { useEffect, useMemo, useState } from 'react';
+import type { WalletState } from './wallet';
+import { clock, len, money, PAYOUTS, payoutShares, place, short, signAndSend, startLabel, usePoll, useNow, type Room } from './lib';
+
+type Filter = 'all' | 'trading' | 'picks';
+type Show = 'upcoming' | 'running' | 'finished';
+
+export const STATE: Record<Room['status'], string> = {
+  open: 'Registering', live: 'Running', ending: 'Paying out', settled: 'Finished', cancelled: 'Cancelled', void: 'Did not start', pending: 'Starting',
+};
+export const gameName = (m: Room['mode']) => (m === 'trading' ? 'Perps' : 'Picks');
+
+export function Lobby({ wallet }: { wallet: WalletState }) {
+  const [data, reload] = usePoll<{ rooms: Room[] }>('/api/arena/rooms', 15_000);
+  const [game, setGame] = useState<Filter>('all');
+  const [show, setShow] = useState<Show>('upcoming');
+  const [mine, setMine] = useState(false);
+  const [sel, setSel] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const now = useNow();
+
+  const rooms = data?.rooms ?? [];
+  const list = useMemo(() => rooms
+    .filter((r) => game === 'all' || r.mode === game)
+    .filter((r) => (show === 'upcoming' ? r.status === 'open' : show === 'running' ? r.status === 'live' || r.status === 'ending' : ['settled', 'cancelled', 'void'].includes(r.status)))
+    .filter((r) => !mine || (wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey)))
+    .sort((a, b) => (show === 'finished' ? b.endTs - a.endTs : a.startTs - b.startTs)), [rooms, game, show, mine, wallet.pubkey]);
+  const counts = { upcoming: rooms.filter((r) => r.status === 'open').length, running: rooms.filter((r) => r.status === 'live' || r.status === 'ending').length };
+  // open on a tab that has rooms in it
+  const [touched, setTouched] = useState(false);
+  useEffect(() => {
+    if (touched || !data) return;
+    if (!counts.upcoming && counts.running) setShow('running');
+  }, [data]); // eslint-disable-line
+  const picked = list.find((r) => r.pda === sel) ?? list[0] ?? null;
+  useEffect(() => { if (picked && picked.pda !== sel) setSel(picked.pda); }, [picked?.pda]); // eslint-disable-line
+
+  return (
+    <main className="lobby">
+      <aside className="filters">
+        <button className="btn gold wide" onClick={() => setCreating(true)}>Create a room</button>
+        <div className="fgroup">
+          <div className="fgroup-t">Game</div>
+          {(['all', 'trading', 'picks'] as Filter[]).map((g) => (
+            <button key={g} className={`fopt${game === g ? ' on' : ''}`} onClick={() => setGame(g)}>{g === 'all' ? 'All games' : g === 'trading' ? 'Perps trading' : 'Polymarket picks'}</button>
+          ))}
+        </div>
+        {wallet.pubkey && (
+          <div className="fgroup">
+            <div className="fgroup-t">Show</div>
+            <button className={`fopt${mine ? ' on' : ''}`} onClick={() => setMine((x) => !x)}>Only rooms I'm in</button>
+          </div>
+        )}
+        <div className="fhelp">
+          <p><b>How a room works.</b> Everyone pays the same buy-in. Each round the weaker half is out: by the return on your own Phoenix perps, or by a wrong call on a Polymarket market. Whoever is left at the end is paid by place.</p>
+          <p>The buy-ins sit in the room’s program account on Solana. If no result is posted in time, every player takes their buy-in back.</p>
+        </div>
+      </aside>
+
+      <section className="board">
+        <div className="tabs">
+          {(['upcoming', 'running', 'finished'] as Show[]).map((s) => (
+            <button key={s} className={show === s ? 'on' : ''} onClick={() => { setShow(s); setTouched(true); }}>
+              {s === 'upcoming' ? 'Registering' : s === 'running' ? 'Running' : 'Finished'}
+              {s !== 'finished' && counts[s] > 0 && <span className="tab-n num">{counts[s]}</span>}
+            </button>
+          ))}
+        </div>
+        <div className="grid">
+          <div className="grow-h">
+            <span>Start</span><span>Name</span><span>Game</span><span className="r">Buy-in</span><span className="r">Prize pool</span><span className="r">Players</span><span>State</span>
+          </div>
+          {list.length === 0 && (
+            <div className="grid-empty">
+              {!data ? 'Loading rooms…' : show === 'upcoming' ? <>No rooms are registering. <button className="link" onClick={() => setCreating(true)}>Create one</button> and send the link to friends.</> : show === 'running' ? 'Nothing is running right now.' : 'No finished rooms yet.'}
+            </div>
+          )}
+          {list.map((r) => {
+            const alive = r.players.filter((p) => p.alive).length;
+            const me = wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey);
+            return (
+              <button key={r.pda} className={`grow-r${picked?.pda === r.pda ? ' sel' : ''}`} onClick={() => setSel(r.pda)} onDoubleClick={() => (location.hash = `#/room/${r.pda}`)}>
+                <span className="num">{r.status === 'open' ? startLabel(r.startTs) : r.status === 'live' ? <span className="live">Live</span> : startLabel(r.startTs)}</span>
+                <span className="g-name">{r.private && <Lock />}{r.title}{me && <span className="you">in</span>}</span>
+                <span className="muted">{gameName(r.mode)} · {r.rounds}×{len(r.roundSecs)}</span>
+                <span className="r num">{money(r.entry)}</span>
+                <span className="r num prize">{money(r.pot)}</span>
+                <span className="r num">{r.status === 'open' ? `${r.players.length}/${r.maxPlayers}` : `${alive}/${r.players.length}`}</span>
+                <span className={`st st-${r.status}`}>{r.status === 'open' ? `in ${clock(r.startTs - now)}` : r.status === 'live' ? `Round ${r.round + 1}/${r.rounds}` : STATE[r.status]}</span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      <aside className="peek">{picked ? <Peek r={picked} wallet={wallet} now={now} /> : <div className="peek-empty">Pick a room to see its payouts and players.</div>}</aside>
+
+      {creating && <CreateRoom wallet={wallet} onClose={() => setCreating(false)} onDone={(pda) => { setCreating(false); reload(); location.hash = `#/room/${pda}`; }} />}
+    </main>
+  );
+}
+
+export const Lock = () => <svg className="lock" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" aria-label="password"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg>;
+
+/** the preview a poker lobby shows next to the list: what it pays, who is in, and the button */
+function Peek({ r, wallet, now }: { r: Room; wallet: WalletState; now: number }) {
+  const alive = r.players.filter((p) => p.alive).length;
+  const shares = payoutShares(r, alive);
+  return (
+    <div className="peek-in">
+      <div className="peek-h">
+        <div className="peek-game">{r.mode === 'trading' ? 'Perps trading · Phoenix' : 'Polymarket picks'}{r.private && <> · <Lock /> password</>}</div>
+        <h2>{r.title}</h2>
+        <div className="peek-when">{r.status === 'open' ? <>Starts {startLabel(r.startTs)} · in <b className="num">{clock(r.startTs - now)}</b></> : STATE[r.status]}</div>
+      </div>
+      <dl className="facts">
+        <div><dt>Buy-in</dt><dd className="num">{money(r.entry)}</dd></div>
+        <div><dt>Prize pool</dt><dd className="num prize">{money(r.pot)}</dd></div>
+        <div><dt>Rounds</dt><dd className="num">{r.rounds} × {len(r.roundSecs)}</dd></div>
+        <div><dt>Players</dt><dd className="num">{r.players.length} / {r.maxPlayers}</dd></div>
+      </dl>
+      <div className="peek-sec">
+        <div className="peek-t">Payouts</div>
+        <table className="pay">
+          <tbody>
+            {r.payout.length ? shares.map((s, i) => <tr key={i}><td>{place(i)}</td><td className="r num muted">{(s * 100).toFixed(s * 100 % 1 ? 1 : 0)}%</td><td className="r num prize">{money(r.pot * s)}</td></tr>)
+              : <tr><td>Everyone left</td><td className="r muted">even split</td><td className="r num prize">{money(r.pot / Math.max(1, alive))} each</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      <div className="peek-sec">
+        <div className="peek-t">Players <span className="faint num">{r.players.length}</span></div>
+        <div className="peek-players">
+          {r.players.length === 0 ? <span className="muted">No one yet.</span> : r.players.map((p) => <span key={p.wallet} className={`chipw num${p.alive ? '' : ' out'}${p.wallet === wallet.pubkey ? ' me' : ''}`}>{short(p.wallet)}</span>)}
+        </div>
+      </div>
+      <div className="peek-act">
+        <a className="btn gold wide" href={`#/room/${r.pda}`}>{r.status === 'open' && !r.players.some((p) => p.wallet === wallet.pubkey) ? `Register · ${money(r.entry)}` : 'Open the room'}</a>
+      </div>
+    </div>
+  );
+}
+
+function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose: () => void; onDone: (pda: string) => void }) {
+  const [f, setF] = useState({ title: '', mode: 'trading' as 'trading' | 'picks', entry: 10, maxPlayers: 9, roundMins: 30, rounds: 3, startInMins: 15, password: '', payout: 'top3' });
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const lengths = f.mode === 'trading' ? [15, 30, 60, 240, 1440] : [60, 240, 720, 1440, 4320];
+  useEffect(() => { if (!lengths.includes(f.roundMins)) setF((x) => ({ ...x, roundMins: lengths[0] })); }, [f.mode]); // eslint-disable-line
+  const num = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setF({ ...f, [k]: Number(e.target.value) });
+  const pool = f.entry * f.maxPlayers;
+  return (
+    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="modal" role="dialog" aria-label="Create a room">
+        <div className="modal-h"><h2>Create a room</h2><button className="x" onClick={onClose} aria-label="Close">×</button></div>
+        <div className="form">
+          <label className="fl span2"><span>Name</span><input value={f.title} maxLength={60} placeholder="Friday night desk" onChange={(e) => setF({ ...f, title: e.target.value })} /></label>
+          <div className="fl span2"><span>Game</span>
+            <div className="seg">
+              <button className={f.mode === 'trading' ? 'on' : ''} onClick={() => setF({ ...f, mode: 'trading' })}>Perps trading</button>
+              <button className={f.mode === 'picks' ? 'on' : ''} onClick={() => setF({ ...f, mode: 'picks' })}>Polymarket picks</button>
+            </div>
+          </div>
+          <label className="fl"><span>Buy-in, $</span><input className="num" type="number" min={1} max={1000} value={f.entry} onChange={num('entry')} /></label>
+          <label className="fl"><span>Seats</span><input className="num" type="number" min={2} max={64} value={f.maxPlayers} onChange={num('maxPlayers')} /></label>
+          <label className="fl"><span>Rounds</span><input className="num" type="number" min={1} max={10} value={f.rounds} onChange={num('rounds')} /></label>
+          <label className="fl"><span>Round length</span><select value={f.roundMins} onChange={num('roundMins')}>{lengths.map((m) => <option key={m} value={m}>{len(m * 60)}</option>)}</select></label>
+          <label className="fl"><span>Starts in, min</span><input className="num" type="number" min={2} max={10080} value={f.startInMins} onChange={num('startInMins')} /></label>
+          <label className="fl"><span>Password</span><input type="password" autoComplete="new-password" placeholder="none: anyone with the link" value={f.password} onChange={(e) => setF({ ...f, password: e.target.value })} /></label>
+          <div className="fl span2"><span>Payouts</span>
+            <div className="payopts">
+              {PAYOUTS.map((p) => <button key={p.id} className={f.payout === p.id ? 'on' : ''} onClick={() => setF({ ...f, payout: p.id })}><b>{p.name}</b><span className="num">{p.note}</span></button>)}
+            </div>
+          </div>
+        </div>
+        <p className="fnote">
+          {f.mode === 'trading'
+            ? 'Each round, players are ranked by the return on their Phoenix perps over exactly that round: closed and open result, less fees and funding, against the most the account held. No trade in a round means out. The bottom half is out.'
+            : 'Before each round, every player picks a side of a Polymarket market that ends inside it. A wrong pick or no pick means out. If everyone misses, everyone stays.'}
+          {' '}With every seat taken the prize pool is <b className="num">{money(pool)}</b>.
+        </p>
+        {err && <p className="ferr">{err}</p>}
+        <div className="modal-f">
+          <button className="btn ghost" onClick={onClose}>Cancel</button>
+          <button className="btn gold" disabled={busy || !wallet.pubkey} onClick={async () => {
+            setBusy(true); setErr(null);
+            try {
+              const r = await signAndSend(wallet, '/api/arena/create', f);
+              // the creator plays too: a second signature pays their own buy-in
+              await signAndSend(wallet, '/api/arena/join', { room: r.room, password: f.password }).catch(() => {});
+              onDone(r.room!);
+            } catch (e) { setErr((e as Error).message); }
+            setBusy(false);
+          }}>{!wallet.pubkey ? 'Connect a wallet first' : busy ? 'Confirm in your wallet…' : `Create and take a seat · ${money(f.entry)}`}</button>
+        </div>
+      </div>
+    </div>
+  );
+}

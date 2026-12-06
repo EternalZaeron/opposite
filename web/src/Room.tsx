@@ -1,0 +1,223 @@
+import { useMemo, useState } from 'react';
+import type { WalletState } from './wallet';
+import { clock, explorer, len, money, payoutShares, place, post, short, signAndSend, signText, startLabel, usePoll, useNow, type Room, type Score } from './lib';
+import { Lock, STATE } from './Lobby';
+import { Chat } from './Chat';
+
+type Tab = 'standings' | 'payouts' | 'structure' | 'chat';
+
+export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) {
+  const [r, reload, err] = usePoll<Room>(`/api/arena/rooms/${pda}${wallet.pubkey ? `?wallet=${wallet.pubkey}` : ''}`, 10_000);
+  const [tab, setTab] = useState<Tab>('standings');
+  const now = useNow();
+  if (!r) return <main className="room"><div className="center-msg">{err ?? 'Loading the room…'}</div></main>;
+  const alive = r.players.filter((p) => p.alive).length;
+  const clockFor = r.status === 'open' ? r.startTs : r.status === 'live' ? r.roundEnd : null;
+
+  return (
+    <main className="room">
+      <section className="room-main">
+        <a href="#/" className="back">Lobby</a>
+        <div className="room-h">
+          <div>
+            <div className="peek-game">{r.mode === 'trading' ? 'Perps trading · Phoenix' : 'Polymarket picks'}{r.private && <> · <Lock /> password</>}</div>
+            <h1>{r.title}</h1>
+          </div>
+          <div className="tclock" aria-live="off">
+            <div className="tclock-k">{r.status === 'open' ? 'Starts in' : r.status === 'live' ? `Round ${r.round + 1} of ${r.rounds} ends in` : STATE[r.status]}</div>
+            <div className="tclock-v num">{clockFor ? clock(clockFor - now) : r.status === 'settled' ? 'Done' : '—'}</div>
+          </div>
+        </div>
+
+        <dl className="facts wide">
+          <div><dt>Prize pool</dt><dd className="num prize">{money(r.pot)}</dd></div>
+          <div><dt>Buy-in</dt><dd className="num">{money(r.entry)}</dd></div>
+          <div><dt>{r.status === 'open' ? 'Registered' : 'Standing'}</dt><dd className="num">{r.status === 'open' ? `${r.players.length} / ${r.maxPlayers}` : `${alive} / ${r.players.length}`}</dd></div>
+          <div><dt>Rounds</dt><dd className="num">{r.rounds} × {len(r.roundSecs)}</dd></div>
+        </dl>
+
+        <Actions r={r} wallet={wallet} now={now} reload={reload} />
+        {r.mode === 'picks' && wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey && p.alive) && (r.status === 'open' || r.status === 'live') && <Picker wallet={wallet} room={r} onPicked={reload} now={now} />}
+
+        <div className="tabs">
+          {(['standings', 'payouts', 'structure'] as Tab[]).map((t) => <button key={t} className={tab === t ? 'on' : ''} onClick={() => setTab(t)}>{t[0].toUpperCase() + t.slice(1)}</button>)}
+          <button className={`only-narrow${tab === 'chat' ? ' on' : ''}`} onClick={() => setTab('chat')}>Chat</button>
+        </div>
+        {tab === 'standings' && <Standings r={r} me={wallet.pubkey} />}
+        {tab === 'payouts' && <Payouts r={r} />}
+        {tab === 'structure' && <Structure r={r} now={now} />}
+        {tab === 'chat' && <div className="only-narrow"><Chat room={r} wallet={wallet} /></div>}
+
+        {r.status === 'settled' && (
+          <p className="proof">
+            Winners were written to Solana{r.settleSig && <> in <a href={explorer(r.settleSig)} target="_blank" rel="noreferrer">this transaction</a></>}, together with a hash of every round’s scores
+            {r.resultsHash && <> (<a href={`/api/arena/results/${r.pda}`} target="_blank" rel="noreferrer">the scores</a>, sha256 <span className="num">{r.resultsHash.slice(0, 12)}…</span>)</>}. Trading scores can be recomputed from Phoenix’s public PnL for each wallet.
+          </p>
+        )}
+      </section>
+      <aside className="room-chat"><Chat room={r} wallet={wallet} /></aside>
+    </main>
+  );
+}
+
+function Actions({ r, wallet, now, reload }: { r: Room; wallet: WalletState; now: number; reload: () => void }) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [msg, setMsg] = useState<{ t: string; sig?: string; bad?: boolean } | null>(null);
+  const [pass, setPass] = useState('');
+  const me = wallet.pubkey ? r.players.find((p) => p.wallet === wallet.pubkey) : undefined;
+  const myPlace = wallet.pubkey ? r.winners.indexOf(wallet.pubkey) : -1;
+  const pastDeadline = r.settleDeadline != null && now >= r.settleDeadline && r.status !== 'settled';
+  const canRefund = !!me && !me.claimed && (r.status === 'cancelled' || r.status === 'void' || pastDeadline);
+  const act = async (name: string, path: string, body: Record<string, unknown> = {}) => {
+    setBusy(name); setMsg(null);
+    try { const s = await signAndSend(wallet, path, { room: r.pda, ...body }); setMsg({ t: name === 'join' ? 'You have a seat.' : 'Done.', sig: s.signature }); reload(); } catch (e) { setMsg({ t: (e as Error).message, bad: true }); }
+    setBusy(null);
+  };
+  return (
+    <div className="acts">
+      {!wallet.pubkey && <button className="btn gold" onClick={() => wallet.connect()}>Connect a wallet to play</button>}
+      {wallet.pubkey && !me && r.status === 'open' && (r.players.length < r.maxPlayers ? (
+        <>
+          {r.private && <input type="password" placeholder="Room password" value={pass} onChange={(e) => setPass(e.target.value)} />}
+          <button className="btn gold" disabled={!!busy || (r.private && !pass)} onClick={() => act('join', '/api/arena/join', { password: pass })}>{busy === 'join' ? 'Confirm in your wallet…' : `Register · ${money(r.entry)}`}</button>
+        </>
+      ) : <span className="muted">Every seat is taken.</span>)}
+      {me && r.status === 'open' && <><span className="acts-note">You’re registered. It starts {startLabel(r.startTs)}.</span><button className="btn ghost" disabled={!!busy} onClick={() => act('leave', '/api/arena/leave')}>{busy === 'leave' ? 'Confirm…' : 'Unregister'}</button></>}
+      {me && r.status === 'live' && <span className="acts-note">{me.alive ? (r.mode === 'trading' ? 'You’re in. Trade Phoenix perps from this wallet before the round ends: no trade means out.' : 'You’re in. Pick before the next round starts.') : 'You’re out of this room.'}</span>}
+      {myPlace >= 0 && r.status === 'settled' && !me?.claimed && <button className="btn gold" disabled={!!busy} onClick={() => act('claim', '/api/arena/claim')}>{busy === 'claim' ? 'Confirm…' : `Collect ${money(r.amounts[myPlace] ?? 0)} · ${place(myPlace)} place`}</button>}
+      {myPlace >= 0 && me?.claimed && <span className="acts-note">You finished {place(myPlace)} and collected {money(r.amounts[myPlace] ?? 0)}.</span>}
+      {canRefund && <button className="btn gold" disabled={!!busy} onClick={() => act('refund', '/api/arena/refund')}>{busy === 'refund' ? 'Confirm…' : `Take back your ${money(r.entry)}`}</button>}
+      {me?.alive && r.mode === 'trading' && r.status === 'live' && <a className="btn ghost" href="https://app.phoenix.trade" target="_blank" rel="noreferrer">Trade on Phoenix</a>}
+      <span className="grow" />
+      <button className="btn ghost" onClick={() => { navigator.clipboard?.writeText(location.href); setMsg({ t: 'Invite link copied.' }); }}>Copy invite link</button>
+      {msg && <div className={`acts-msg${msg.bad ? ' bad' : ''}`}>{msg.t} {msg.sig && <a href={explorer(msg.sig)} target="_blank" rel="noreferrer">View transaction</a>}</div>}
+    </div>
+  );
+}
+
+/** everyone against every round: who made it through which, and by how much */
+function Standings({ r, me }: { r: Room; me: string | null }) {
+  const cols = useMemo(() => {
+    const c = r.results.map((x) => ({ round: x.round, scores: new Map(x.scores.map((s) => [s.wallet, s])), live: false }));
+    if (r.live) c.push({ round: r.results.length, scores: new Map(r.live.map((s) => [s.wallet, s])), live: true });
+    return c;
+  }, [r]);
+  if (!r.players.length) return <div className="empty">No one has registered yet. Send the invite link.</div>;
+  const outAt = (w: string) => { const i = cols.findIndex((c) => !c.live && c.scores.get(w)?.out); return i < 0 ? Infinity : i; };
+  const last = (w: string) => cols[cols.length - 1]?.scores.get(w);
+  const rows = r.status === 'settled' && r.winners.length
+    ? [...r.players].sort((a, b) => { const ia = r.winners.indexOf(a.wallet), ib = r.winners.indexOf(b.wallet); return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || outAt(b.wallet) - outAt(a.wallet); })
+    : [...r.players].sort((a, b) => outAt(b.wallet) - outAt(a.wallet) || (last(b.wallet)?.pct ?? 0) - (last(a.wallet)?.pct ?? 0));
+  return (
+    <div className="stand" style={{ ['--cols' as string]: Math.max(1, cols.length) }}>
+      <div className="stand-r stand-h"><span>#</span><span>Player</span>{cols.length ? cols.map((c) => <span key={c.round}>Round {c.round + 1}{c.live && <span className="live"> live</span>}</span>) : <span>Round 1</span>}</div>
+      {rows.map((p, i) => {
+        const o = outAt(p.wallet);
+        const won = r.winners.indexOf(p.wallet);
+        return (
+          <div key={p.wallet} className={`stand-r${o !== Infinity ? ' out' : ''}${p.wallet === me ? ' me' : ''}`}>
+            <span className="num muted">{i + 1}</span>
+            <span className="num who">{short(p.wallet)}{p.wallet === me && <span className="you">you</span>}{won >= 0 && <span className="medal">{place(won)} · {money(r.amounts[won] ?? 0)}</span>}</span>
+            {cols.length ? cols.map((c, ci) => {
+              const s = c.scores.get(p.wallet);
+              if (!s || ci > o) return <span key={c.round} className="faint">–</span>;
+              return <span key={c.round} className={`cell${s.out ? ' cut' : ''}`}><Cell s={s} mode={r.mode} /></span>;
+            }) : <span className="faint">{r.status === 'void' || r.status === 'cancelled' ? 'Did not start: everyone can take their buy-in back' : 'Waiting for the start'}</span>}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function Cell({ s, mode }: { s: Score; mode: Room['mode'] }) {
+  if (mode === 'trading') {
+    if (!s.trades) return <span className="muted">{s.why ?? 'No trade'}</span>;
+    const pct = s.pct ?? 0;
+    return <><b className={`num ${pct > 0 ? 'up' : pct < 0 ? 'down' : ''}`}>{pct >= 0 ? '+' : ''}{pct.toFixed(2)}%</b><small className="num"> {s.trades} trades{s.out ? ' · out' : ''}</small></>;
+  }
+  if (!s.pick) return <span className="muted">{s.why ?? 'No pick'}</span>;
+  const res = s.pick.result === 'won' ? 'right' : s.pick.result === 'lost' ? 'wrong' : s.pick.result === 'void' ? 'void' : 'waiting';
+  return <><span className="pickt" title={s.pick.title ?? ''}>{s.pick.title ?? s.pick.market}</span><small className={res === 'right' ? 'up' : res === 'wrong' ? 'down' : ''}> {res}</small></>;
+}
+
+function Payouts({ r }: { r: Room }) {
+  const alive = r.players.filter((p) => p.alive).length;
+  const shares = payoutShares(r, alive);
+  return (
+    <div className="panel">
+      <table className="pay big">
+        <thead><tr><th>Place</th><th className="r">Share</th><th className="r">Prize</th>{r.status === 'settled' && <th>Player</th>}</tr></thead>
+        <tbody>
+          {r.payout.length ? shares.map((s, i) => (
+            <tr key={i}><td>{place(i)}</td><td className="r num muted">{(s * 100).toFixed(s * 100 % 1 ? 1 : 0)}%</td><td className="r num prize">{money(r.status === 'settled' ? r.amounts[i] ?? 0 : r.pot * s)}</td>{r.status === 'settled' && <td className="num">{r.winners[i] ? short(r.winners[i]) : '–'}</td>}</tr>
+          )) : <tr><td>Everyone left</td><td className="r muted">even split</td><td className="r num prize">{money(r.pot / Math.max(1, alive))} each</td>{r.status === 'settled' && <td />}</tr>}
+        </tbody>
+      </table>
+      <p className="pnote">{r.payout.length ? 'Places go to whoever lasted longest; between players who went out in the same round, the better score that round ranks higher. With fewer players than paid places, the table is cut and scaled back to 100%.' : 'The pot is split evenly between everyone still standing at the end.'} The table is fixed on-chain when the room is created.</p>
+    </div>
+  );
+}
+
+/** the round schedule, like a blind structure */
+function Structure({ r, now }: { r: Room; now: number }) {
+  return (
+    <div className="panel">
+      <table className="pay big">
+        <thead><tr><th>Round</th><th>Starts</th><th>Ends</th><th>Who goes out</th></tr></thead>
+        <tbody>
+          {Array.from({ length: r.rounds }, (_, i) => {
+            const a = r.startTs + i * r.roundSecs, b = a + r.roundSecs;
+            const cur = now >= a && now < b && r.status === 'live';
+            return (
+              <tr key={i} className={cur ? 'cur' : now >= b ? 'done' : ''}>
+                <td className="num">{i + 1}{cur && <span className="live"> now</span>}</td><td className="num">{startLabel(a)}</td><td className="num">{startLabel(b)}</td>
+                <td className="muted">{r.mode === 'trading' ? 'No trade, then the bottom half by return' : 'Wrong pick or no pick'}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <p className="pnote">{r.mode === 'trading'
+        ? 'Return = change in the wallet’s Phoenix PnL over the round (closed and open, less fees and funding), divided by the most the account held during the round, so money added mid-round can’t inflate it. If nobody traded, everyone stays.'
+        : 'Picks lock when the round starts and stay hidden until then. A market resolved 50-50 counts as void: the pick stays. If everyone misses, everyone stays.'}</p>
+    </div>
+  );
+}
+
+interface PickMarket { marketId: string; event: string; title: string; yes: string; no: string; closeTime: number; icon?: string; category: string }
+function Picker({ wallet, room, onPicked, now }: { wallet: WalletState; room: Room; onPicked: () => void; now: number }) {
+  const [d] = usePoll<{ round: number; roundStart: number; markets: PickMarket[] }>(`/api/arena/markets/${room.pda}`, 60_000);
+  const [q, setQ] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  if (!d || d.roundStart - now <= 0) return null;
+  const list = d.markets.filter((m) => !q || `${m.event} ${m.title}`.toLowerCase().includes(q.toLowerCase())).slice(0, 40);
+  const pick = async (m: PickMarket, isYes: boolean) => {
+    setBusy(true); setErr(null);
+    try {
+      const signature = await signText(wallet, `Arena pick\nroom: ${room.pda}\nround: ${d.round + 1}\nmarket: ${m.marketId}\nside: ${isYes ? 'YES' : 'NO'}`);
+      await post('/api/arena/pick', { room: room.pda, wallet: wallet.pubkey, market: m.marketId, isYes, signature });
+      onPicked();
+    } catch (e) { setErr((e as Error).message); }
+    setBusy(false);
+  };
+  return (
+    <div className="panel picker">
+      <div className="panel-h"><b>Your pick for round {d.round + 1}</b><span className="muted">locks in <span className="num">{clock(d.roundStart - now)}</span></span><span className="grow" /><input placeholder="Search markets" value={q} onChange={(e) => setQ(e.target.value)} /></div>
+      {room.myPick && <p className="pnote">Picked: <b>{room.myPick.title}</b>. You can change it until the round starts.</p>}
+      {err && <p className="ferr">{err}</p>}
+      {d.markets.length === 0 ? <p className="pnote">No Polymarket market ends inside this round.</p> : (
+        <div className="mkts">
+          {list.map((m) => (
+            <div key={m.marketId} className="mkt">
+              <div className="mkt-t"><b>{m.title && m.title !== m.event ? m.title : m.event}</b><span className="muted">{m.title && m.title !== m.event ? `${m.event} · ` : ''}ends in {clock(m.closeTime / 1000 - now)}</span></div>
+              <button className={`btn sm ${room.myPick?.market === m.marketId && room.myPick.isYes ? 'gold' : 'ghost'}`} disabled={busy} onClick={() => pick(m, true)}>{m.yes}</button>
+              <button className={`btn sm ${room.myPick?.market === m.marketId && !room.myPick.isYes ? 'gold' : 'ghost'}`} disabled={busy} onClick={() => pick(m, false)}>{m.no}</button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

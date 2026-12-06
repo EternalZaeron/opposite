@@ -1,0 +1,54 @@
+/**
+ * The two outside sources a room is scored from, both public:
+ *  - Phoenix: a wallet's perp fills (did it trade inside the round?)
+ *  - Polymarket: two-outcome markets ending in the next week, for picks rooms
+ */
+const PHX = 'https://perp-api.phoenix.trade';
+const GAMMA = 'https://gamma-api.polymarket.com';
+
+export interface PhoenixFill { t: number; symbol: string; size: number; price: number }
+const fillCache = new Map<string, { at: number; v: PhoenixFill[] }>();
+export async function phoenixFills(wallet: string): Promise<PhoenixFill[]> {
+  const hit = fillCache.get(wallet);
+  if (hit && Date.now() - hit.at < 15_000) return hit.v;
+  const r = await fetch(`${PHX}/v1/trader/${wallet}/trades-history?limit=100`, { signal: AbortSignal.timeout(10_000) });
+  if (!r.ok) throw new Error(`Phoenix trade history ${r.status}`);
+  const j: any = await r.json();
+  const v: PhoenixFill[] = (j.data ?? []).map((f: any) => ({ t: Date.parse(f.timestamp), symbol: String(f.marketSymbol), size: Math.abs(Number(f.baseLotsDelta)), price: Number(f.price) }))
+    .filter((f: PhoenixFill) => f.size > 0 && f.price > 0);
+  fillCache.set(wallet, { at: Date.now(), v });
+  if (fillCache.size > 5000) fillCache.clear();
+  return v;
+}
+
+export interface PmMarket { marketId: string; eventTitle: string; title: string; yesLabel: string; noLabel: string; closeTime: number; icon?: string; category: string; volume: number }
+let markets = new Map<string, PmMarket>();
+
+async function refresh() {
+  const next = new Map<string, PmMarket>();
+  const from = new Date().toISOString(), to = new Date(Date.now() + 8 * 86400_000).toISOString();
+  for (let offset = 0; offset < 2000; offset += 500) {
+    const r = await fetch(`${GAMMA}/markets?active=true&closed=false&end_date_min=${from}&end_date_max=${to}&limit=500&offset=${offset}&order=volume24hr&ascending=false`, { signal: AbortSignal.timeout(20_000) });
+    if (!r.ok) break;
+    const rows: any[] = await r.json();
+    for (const m of rows) {
+      let outs: string[] = [];
+      try { outs = JSON.parse(m.outcomes ?? '[]'); } catch { /* skip */ }
+      if (outs.length !== 2 || !m.endDate || m.acceptingOrders === false) continue;
+      const ev = m.events?.[0];
+      next.set(`POLY-${m.id}`, {
+        marketId: `POLY-${m.id}`, eventTitle: ev?.title ?? m.question, title: m.groupItemTitle || m.question, yesLabel: outs[0], noLabel: outs[1],
+        closeTime: Date.parse(m.endDate), icon: m.icon || m.image || undefined, category: ev?.category ?? m.category ?? '', volume: Number(m.volume24hr) || 0,
+      });
+    }
+    if (rows.length < 500) break;
+  }
+  if (next.size) markets = next;
+}
+
+export function startSources() {
+  const loop = () => refresh().catch((e) => console.warn('polymarket', (e as Error).message)).finally(() => setTimeout(loop, 10 * 60_000));
+  loop();
+}
+export const pmMarket = (id: string) => markets.get(id);
+export const pmMarkets = () => [...markets.values()].sort((a, b) => b.volume - a.volume);

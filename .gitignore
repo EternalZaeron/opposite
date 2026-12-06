@@ -1,0 +1,9 @@
+node_modules
+dist
+.env
+.env.*
+server/.cache
+program/target
+program/.anchor
+*.log
+.DS_Store

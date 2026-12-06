@@ -1,0 +1,602 @@
+/**
+ * Opposite Arena: survivor rooms. Players pay an entry into a room's on-chain vault (the arena program, devnet for
+ * now); every round the weakest half is knocked out, and the last ones standing split the pot.
+ *
+ *  - Trading rooms score each round by the return of the player's own Phoenix perps, read from Phoenix's public
+ *    per-wallet PnL (realized + unrealized, less fees and funding) over exactly the round's minutes. Anyone can
+ *    recompute it. A player who made no trade in a round is out: sitting at zero is not a strategy.
+ *  - Picks rooms: before each round every player picks one side of a Polymarket market that ends inside the round.
+ *    A wrong pick (or none) is out; if the whole field would go out, everyone stays.
+ *
+ * The server holds the resolver key: it sponsors fees and rent (players need no SOL), co-signs entries into private
+ * rooms after checking the password, and posts the winners once the room ends. It cannot send the pot anywhere but
+ * to the room's own players, and past the deadline every player can take their entry back.
+ */
+import { DatabaseSync } from 'node:sqlite';
+import { createHash, createPublicKey, verify, scryptSync, randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import type { IncomingMessage } from 'node:http';
+import {
+  address, getAddressEncoder, getAddressDecoder, getProgramDerivedAddress, createKeyPairSignerFromBytes, generateKeyPairSigner, createSolanaRpc,
+  pipe, createTransactionMessage, setTransactionMessageFeePayer, setTransactionMessageLifetimeUsingBlockhash, appendTransactionMessageInstructions,
+  compileTransaction, partiallySignTransaction, getBase64EncodedWireTransaction, AccountRole, type Address, type KeyPairSigner,
+} from '@solana/kit';
+import { phoenixFills, pmMarket, pmMarkets } from './sources.ts';
+
+const DIR = fileURLToPath(new URL('../.cache/', import.meta.url));
+mkdirSync(DIR, { recursive: true });
+const RPC_URL = process.env.ARENA_RPC || 'https://api.devnet.solana.com';
+const rpc = createSolanaRpc(RPC_URL);
+export const ARENA_PROGRAM = address('3uLnc4HfwJyFuFw5cWSfGUVedHieFv3gfb55kxCRwKNG');
+const TOKEN = address('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
+const ATA = address('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
+const SYSTEM = address('11111111111111111111111111111111');
+const DECIMALS = 6;
+const addrEnc = getAddressEncoder(), dec = getAddressDecoder();
+const enc = { encode: (a: Address) => new Uint8Array(addrEnc.encode(a)) };
+const PHX = 'https://perp-api.phoenix.trade';
+
+// ---------------- keys and the test dollar ----------------
+let resolver: KeyPairSigner | null = null;
+async function resolverKey() {
+  if (!resolver) resolver = await createKeyPairSignerFromBytes(new Uint8Array(JSON.parse(readFileSync(DIR + 'resolver.json', 'utf8'))));
+  return resolver;
+}
+interface Conf { mint?: string }
+const CONF = DIR + 'arena.json';
+const conf = (): Conf => (existsSync(CONF) ? JSON.parse(readFileSync(CONF, 'utf8')) : {});
+
+/** the arena's test dollar (6 decimals, minted by the resolver for the faucet), created on first use */
+let mintP: Promise<Address> | null = null;
+export function arenaMint(): Promise<Address> {
+  return (mintP ??= (async () => {
+    const c = conf();
+    if (c.mint) return address(c.mint);
+    const r = await resolverKey();
+    const m = await generateKeyPairSigner();
+    const rent = BigInt(await rpc.getMinimumBalanceForRentExemption(82n).send());
+    const create = u8s([0, 0, 0, 0], u64(rent), u64(82n), enc.encode(TOKEN)); // system: create account
+    const init = u8s([20, DECIMALS], enc.encode(r.address), [0]); // token: initialize mint 2, no freeze authority
+    await sendServer([
+      ix(SYSTEM, [[r.address, AccountRole.WRITABLE_SIGNER], [m.address, AccountRole.WRITABLE_SIGNER]], create),
+      ix(TOKEN, [[m.address, AccountRole.WRITABLE]], init),
+    ], [m]);
+    writeFileSync(CONF, JSON.stringify({ ...c, mint: m.address }));
+    return m.address;
+  })().catch((e) => { mintP = null; throw e; }));
+}
+
+// ---------------- encoding ----------------
+const u8s = (...parts: ArrayLike<number>[]) => { const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0)); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; } return out; };
+const u64 = (n: bigint | number) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };
+const i64 = (n: bigint | number) => { const b = Buffer.alloc(8); b.writeBigInt64LE(BigInt(n)); return b; };
+const u16 = (n: number) => { const b = Buffer.alloc(2); b.writeUInt16LE(n); return b; };
+const disc = (name: string) => createHash('sha256').update(`global:${name}`).digest().subarray(0, 8);
+type Meta = [Address, AccountRole];
+const ix = (programAddress: Address, accounts: Meta[], data: Uint8Array) => ({ programAddress, accounts: accounts.map(([a, role]) => ({ address: a, role })), data });
+
+const pda = async (seeds: (string | Uint8Array)[], program: Address = ARENA_PROGRAM) => (await getProgramDerivedAddress({ programAddress: program, seeds })) [0];
+export const roomPda = (creator: string, id: bigint) => pda(['room', enc.encode(address(creator)), u64(id)]);
+const vaultPda = (room: Address) => pda(['vault', enc.encode(room)]);
+const entryPda = (room: Address, player: string) => pda(['entry', enc.encode(room), enc.encode(address(player))]);
+export const ataOf = async (owner: string) => pda([enc.encode(address(owner)), enc.encode(TOKEN), enc.encode(await arenaMint())], ATA);
+
+// ---------------- transactions ----------------
+async function blockhash() { return (await rpc.getLatestBlockhash({ commitment: 'confirmed' }).send()).value; }
+
+/** a transaction paid by the resolver and signed by it (and `extra`); the players named as signers sign it in their wallet */
+async function build(ixs: ReturnType<typeof ix>[], extra: KeyPairSigner[] = []) {
+  const r = await resolverKey();
+  const bh = await blockhash();
+  const msg = pipe(createTransactionMessage({ version: 0 }), (m) => setTransactionMessageFeePayer(r.address, m), (m) => setTransactionMessageLifetimeUsingBlockhash(bh, m), (m) => appendTransactionMessageInstructions(ixs as any, m));
+  const tx = await partiallySignTransaction([r.keyPair, ...extra.map((s) => s.keyPair)], compileTransaction(msg));
+  return getBase64EncodedWireTransaction(tx);
+}
+async function sendServer(ixs: ReturnType<typeof ix>[], extra: KeyPairSigner[] = []) { return sendRaw(await build(ixs, extra)); }
+
+/** broadcast a fully signed transaction and wait until it is confirmed */
+export async function sendRaw(b64: string): Promise<string> {
+  const sig = await rawRpc<string>('sendTransaction', [b64, { encoding: 'base64', preflightCommitment: 'confirmed' }]);
+  for (let i = 0; i < 40; i++) {
+    await new Promise((s) => setTimeout(s, 1500));
+    const st = (await rawRpc<any>('getSignatureStatuses', [[sig]])).value?.[0];
+    if (st?.err) throw new Error(`Transaction failed: ${JSON.stringify(st.err)}`);
+    if (st?.confirmationStatus === 'confirmed' || st?.confirmationStatus === 'finalized') return sig;
+  }
+  throw new Error(`Not confirmed in time: ${sig}`);
+}
+async function rawRpc<T>(method: string, params: unknown[]): Promise<T> {
+  for (let a = 0; a < 5; a++) {
+    const r = await fetch(RPC_URL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: AbortSignal.timeout(30_000) });
+    if (r.status === 429) { await new Promise((s) => setTimeout(s, 1500 * (a + 1))); continue; }
+    const j: any = await r.json();
+    if (j.error) {
+      const logs: string[] = j.error.data?.logs ?? [];
+      const m = logs.map((l) => /Error Message: (.*)$/.exec(l)?.[1]).find(Boolean);
+      throw new Error(m ? m.replace(/\.$/, '') + '.' : j.error.message);
+    }
+    return j.result as T;
+  }
+  throw new Error('The Solana devnet node is busy: try again in a few seconds.');
+}
+
+// ---------------- the room and its players on-chain ----------------
+export interface ChainRoom {
+  creator: string; mint: string; id: bigint; entryFee: number; maxPlayers: number; players: number; mode: number; private: boolean;
+  startTs: number; endTs: number; settleDeadline: number; settled: boolean; cancelled: boolean; payout: number[]; winners: string[]; amounts: number[];
+}
+function parseRoom(d: Buffer): ChainRoom {
+  let o = 8;
+  const key = () => { const k = dec.decode(d.subarray(o, o + 32)); o += 32; return k as string; };
+  const creator = key(), mint = key();
+  const id = d.readBigUInt64LE(o); o += 8;
+  const entryFee = Number(d.readBigUInt64LE(o)) / 10 ** DECIMALS; o += 8;
+  const maxPlayers = d.readUInt16LE(o); o += 2;
+  const players = d.readUInt16LE(o); o += 2;
+  const mode = d[o++], priv = d[o++] === 1;
+  const startTs = Number(d.readBigInt64LE(o)); o += 8;
+  const endTs = Number(d.readBigInt64LE(o)); o += 8;
+  const settleDeadline = Number(d.readBigInt64LE(o)); o += 8;
+  const settled = d[o++] === 1, cancelled = d[o++] === 1;
+  const np = d.readUInt32LE(o); o += 4;
+  const payout: number[] = [];
+  for (let i = 0; i < np; i++) { payout.push(d.readUInt16LE(o)); o += 2; }
+  const n = d.readUInt32LE(o); o += 4;
+  const winners: string[] = [];
+  for (let i = 0; i < n; i++) winners.push(key());
+  const na = d.readUInt32LE(o); o += 4;
+  const amounts: number[] = [];
+  for (let i = 0; i < na; i++) { amounts.push(Number(d.readBigUInt64LE(o)) / 10 ** DECIMALS); o += 8; }
+  return { creator, mint, id, entryFee, maxPlayers, players, mode, private: priv, startTs, endTs, settleDeadline, settled, cancelled, payout, winners, amounts };
+}
+const chainCache = new Map<string, { at: number; v: { room: ChainRoom | null; entries: { player: string; claimed: boolean }[] } }>();
+export async function chainState(room: string, maxAgeMs = 10_000) {
+  const hit = chainCache.get(room);
+  if (hit && Date.now() - hit.at < maxAgeMs) return hit.v;
+  const acc: any = await rawRpc('getAccountInfo', [room, { encoding: 'base64', commitment: 'confirmed' }]);
+  const data = acc.value ? Buffer.from(acc.value.data[0], 'base64') : null;
+  let entries: { player: string; claimed: boolean }[] = [];
+  if (data) {
+    const list: any[] = await rawRpc('getProgramAccounts', [ARENA_PROGRAM, { encoding: 'base64', commitment: 'confirmed', filters: [{ dataSize: 8 + 32 + 32 + 1 + 32 + 1 }, { memcmp: { offset: 8, bytes: room } }] }]);
+    entries = list.map((x) => { const d = Buffer.from(x.account.data[0], 'base64'); return { player: dec.decode(d.subarray(40, 72)) as string, claimed: d[72] === 1 }; });
+  }
+  const v = { room: data ? parseRoom(data) : null, entries };
+  chainCache.set(room, { at: Date.now(), v });
+  return v;
+}
+
+// ---------------- what the server keeps ----------------
+const db = new DatabaseSync(DIR + 'arena.db');
+db.exec(`
+PRAGMA journal_mode = WAL;
+CREATE TABLE IF NOT EXISTS rooms (
+  pda TEXT PRIMARY KEY, id TEXT NOT NULL, creator TEXT NOT NULL, title TEXT NOT NULL, mode INTEGER NOT NULL, entry REAL NOT NULL,
+  max_players INTEGER NOT NULL, private INTEGER NOT NULL, pass TEXT, start_ts INTEGER NOT NULL, round_secs INTEGER NOT NULL,
+  rounds INTEGER NOT NULL, end_ts INTEGER NOT NULL, created_ms INTEGER NOT NULL, settle_sig TEXT, results_hash TEXT
+);
+CREATE TABLE IF NOT EXISTS rounds (room TEXT NOT NULL, round INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (room, round));
+CREATE TABLE IF NOT EXISTS equity (room TEXT NOT NULL, round INTEGER NOT NULL, wallet TEXT NOT NULL, start REAL, peak REAL NOT NULL, PRIMARY KEY (room, round, wallet));
+CREATE TABLE IF NOT EXISTS picks (room TEXT NOT NULL, round INTEGER NOT NULL, wallet TEXT NOT NULL, market TEXT NOT NULL, is_yes INTEGER NOT NULL, title TEXT, at_ms INTEGER NOT NULL, PRIMARY KEY (room, round, wallet));
+CREATE TABLE IF NOT EXISTS faucet (wallet TEXT PRIMARY KEY, at_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS chat (id INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL, wallet TEXT NOT NULL, body TEXT NOT NULL, at_ms INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS chat_by_room ON chat (room, id);
+CREATE TABLE IF NOT EXISTS chat_nonces (wallet TEXT PRIMARY KEY, message TEXT NOT NULL, expires_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS chat_sessions (token TEXT PRIMARY KEY, wallet TEXT NOT NULL, expires_ms INTEGER NOT NULL);
+`);
+interface RoomRow { pda: string; id: string; creator: string; title: string; mode: number; entry: number; max_players: number; private: number; pass: string | null; start_ts: number; round_secs: number; rounds: number; end_ts: number; created_ms: number; settle_sig: string | null; results_hash: string | null }
+const roomRow = (pda: string) => db.prepare('SELECT * FROM rooms WHERE pda = ?').get(pda) as RoomRow | undefined;
+
+const hashPass = (p: string) => { const salt = randomBytes(12).toString('hex'); return `${salt}:${scryptSync(p, salt, 32).toString('hex')}`; };
+const passOk = (p: string, stored: string) => { const [salt, h] = stored.split(':'); const x = scryptSync(p, salt, 32); return timingSafeEqual(x, Buffer.from(h, 'hex')); };
+
+// ---------------- scoring ----------------
+export interface Score { wallet: string; out: boolean; why?: string; pnl?: number; base?: number; pct?: number; trades?: number; pick?: { market: string; title: string | null; isYes: boolean; result?: 'won' | 'lost' | 'void' | 'pending' } }
+
+/** a wallet's Phoenix net PnL (realized + unrealized − fees − funding) at the end of the last minute before `t` */
+async function netAt(wallet: string, t0: number, t1: number) {
+  const r = await fetch(`${PHX}/v1/users/${wallet}/pnl?resolution=1m&startTime=${(t0 - 180) * 1000}&endTime=${t1 * 1000}`, { signal: AbortSignal.timeout(15_000) });
+  const rows: any[] = r.ok ? await r.json() : [];
+  const net = (x: any) => Number(x.cumulativePnl) + Number(x.unrealizedPnl) - Number(x.cumulativeFundingPayment) - Number(x.cumulativeTakerFee) - Number(x.cumulativeMakerFee);
+  const before = rows.filter((x) => x.endTime < t0).at(-1), last = rows.filter((x) => x.endTime <= t1).at(-1);
+  // no row before the round: the wallet had no history yet, so it started from zero
+  const a = before ? net(before) : 0;
+  return { start: a, end: last ? net(last) : a };
+}
+/** what the wallet has on Phoenix right now: collateral plus open positions' result, across its subaccounts */
+async function equityNow(wallet: string): Promise<number> {
+  const r = await fetch(`${PHX}/v1/trader/state/${wallet}`, { signal: AbortSignal.timeout(15_000) });
+  if (!r.ok) return 0;
+  const s: any = await r.json();
+  return (s.snapshot?.subaccounts ?? []).reduce((t: number, sa: any) => t + (Number(sa.margin?.effectiveCollateral?.ui) || 0), 0);
+}
+
+async function scoreTrading(room: RoomRow, round: number, alive: string[], t1: number): Promise<Score[]> {
+  const t0 = room.start_ts + round * room.round_secs;
+  return Promise.all(alive.map(async (w) => {
+    try {
+      const [n, fills] = await Promise.all([netAt(w, t0, t1), phoenixFills(w).catch(() => [])]);
+      const trades = fills.filter((f) => f.t >= t0 * 1000 && f.t <= t1 * 1000).length;
+      const e = db.prepare('SELECT start, peak FROM equity WHERE room = ? AND round = ? AND wallet = ?').get(room.pda, round, w) as { start: number | null; peak: number } | undefined;
+      // the base is the most the account held during the round, so money added after the start can't inflate the return
+      const base = Math.max(e?.peak ?? 0, e?.start ?? 0);
+      const pnl = n.end - n.start;
+      return { wallet: w, out: false, pnl, base, pct: base >= 1 ? (pnl / base) * 100 : 0, trades };
+    } catch { return { wallet: w, out: false, pnl: 0, base: 0, pct: 0, trades: 0, why: 'Phoenix did not answer' }; }
+  }));
+}
+
+/** the bottom half is out; no trade in the round is out first. Keeps at least one. */
+function cutTrading(s: Score[]): Score[] {
+  if (s.length <= 1) return s;
+  if (s.every((x) => !x.trades)) return s.map((x) => ({ ...x, why: 'Nobody traded: everyone stays' }));
+  const ranked = [...s].sort((a, b) => (b.trades ? 1 : 0) - (a.trades ? 1 : 0) || (b.pct ?? 0) - (a.pct ?? 0) || (b.pnl ?? 0) - (a.pnl ?? 0));
+  const cut = Math.max(Math.floor(s.length / 2), ranked.filter((x) => !x.trades).length);
+  const outSet = new Set(ranked.slice(Math.max(1, s.length - cut)).map((x) => x.wallet));
+  return s.map((x) => (outSet.has(x.wallet) ? { ...x, out: true, why: x.trades ? 'Bottom half this round' : 'No trade this round' } : x));
+}
+
+const resCache = new Map<string, { at: number; v: { resolved: boolean; yesPays?: number } }>();
+async function resolution(marketId: string) {
+  const hit = resCache.get(marketId);
+  if (hit && (hit.v.resolved || Date.now() - hit.at < 60_000)) return hit.v;
+  let v: { resolved: boolean; yesPays?: number } = { resolved: false };
+  const m = /^POLY-(\d+)(?:-([01]))?$/.exec(marketId);
+  if (m) {
+    try {
+      const r = await fetch(`https://gamma-api.polymarket.com/markets?id=${m[1]}&closed=true`, { signal: AbortSignal.timeout(8000) });
+      const g: any = r.ok ? (await r.json())?.[0] : null;
+      const prices: number[] = g?.outcomePrices ? JSON.parse(g.outcomePrices).map(Number) : [];
+      const yi = Number(m[2] ?? 0), yp = prices[yi], np = prices[1 - yi];
+      if (g?.closed && prices.length === 2 && [0, 0.5, 1].includes(yp) && yp + np === 1) v = { resolved: true, yesPays: yp };
+    } catch { /* asked again later */ }
+  }
+  resCache.set(marketId, { at: Date.now(), v });
+  return v;
+}
+
+async function scorePicks(room: RoomRow, round: number, alive: string[]): Promise<{ s: Score[]; done: boolean }> {
+  const picks = new Map((db.prepare('SELECT * FROM picks WHERE room = ? AND round = ?').all(room.pda, round) as any[]).map((p) => [p.wallet, p]));
+  let done = true;
+  const s: Score[] = await Promise.all(alive.map(async (w) => {
+    const p = picks.get(w);
+    if (!p) return { wallet: w, out: true, why: 'No pick' };
+    const r = await resolution(p.market);
+    const pick = { market: p.market, title: p.title, isYes: !!p.is_yes };
+    if (!r.resolved) { done = false; return { wallet: w, out: false, pick: { ...pick, result: 'pending' as const } }; }
+    if (r.yesPays === 0.5) return { wallet: w, out: false, pick: { ...pick, result: 'void' as const } };
+    const won = (r.yesPays === 1) === !!p.is_yes;
+    return { wallet: w, out: !won, why: won ? undefined : 'Wrong pick', pick: { ...pick, result: won ? 'won' as const : 'lost' as const } };
+  }));
+  // the whole field went out: everyone stays
+  if (done && s.length && s.every((x) => x.out)) return { s: s.map((x) => ({ ...x, out: false, why: 'Everyone missed: everyone stays' })), done };
+  return { s, done };
+}
+
+// ---------------- the game loop ----------------
+const now = () => Math.floor(Date.now() / 1000);
+const roundsOf = (room: string) => (db.prepare('SELECT round, json FROM rounds WHERE room = ? ORDER BY round').all(room) as { round: number; json: string }[]).map((r) => ({ round: r.round, scores: JSON.parse(r.json) as Score[] }));
+function aliveAfter(players: string[], rounds: { scores: Score[] }[]) {
+  const out = new Set(rounds.flatMap((r) => r.scores.filter((x) => x.out).map((x) => x.wallet)));
+  return players.filter((p) => !out.has(p));
+}
+
+async function tick() {
+  const t = now();
+  const live = db.prepare('SELECT * FROM rooms WHERE settle_sig IS NULL AND start_ts <= ? AND end_ts + 86400 > ?').all(t + 60, t) as unknown as RoomRow[];
+  for (const room of live) {
+    try {
+      const { room: chain, entries } = await chainState(room.pda, 5000);
+      if (!chain || chain.cancelled || chain.settled) continue;
+      const players = entries.map((e) => e.player);
+      if (players.length < 2) continue;
+      const done = roundsOf(room.pda);
+      let alive = aliveAfter(players, done);
+      const k = done.length;
+      if (k < room.rounds && alive.length > 1) {
+        const r0 = room.start_ts + k * room.round_secs, r1 = r0 + room.round_secs;
+        if (room.mode === 0 && t >= r0 - 30 && t < r1) {
+          // the round's equity: at its start, and the most it reached
+          for (const w of alive) {
+            const eq = await equityNow(w).catch(() => null);
+            if (eq == null) continue;
+            db.prepare(`INSERT INTO equity (room, round, wallet, start, peak) VALUES (?, ?, ?, ?, ?)
+              ON CONFLICT (room, round, wallet) DO UPDATE SET peak = MAX(peak, excluded.peak)`).run(room.pda, k, w, eq, eq);
+          }
+        }
+        if (t >= r1 + 90) { // a minute and a half for Phoenix's minute buckets to close
+          if (room.mode === 0) {
+            const s = cutTrading(await scoreTrading(room, k, alive, r1));
+            db.prepare('INSERT OR REPLACE INTO rounds (room, round, json) VALUES (?, ?, ?)').run(room.pda, k, JSON.stringify(s));
+          } else {
+            const { s, done: finished } = await scorePicks(room, k, alive);
+            // markets resolve on Polymarket's clock; after 12 hours an unresolved pick counts as void
+            if (finished || t > r1 + 12 * 3600) db.prepare('INSERT OR REPLACE INTO rounds (room, round, json) VALUES (?, ?, ?)').run(room.pda, k, JSON.stringify(s.map((x) => (x.pick?.result === 'pending' ? { ...x, out: false, pick: { ...x.pick, result: 'void' as const } } : x))));
+          }
+        }
+      }
+      // the end: the room's on-chain end has passed and no round is left to play
+      const after = roundsOf(room.pda);
+      alive = aliveAfter(players, after);
+      const over = after.length >= room.rounds || alive.length <= 1;
+      if (over && t >= chain.endTs && t < chain.settleDeadline) await settle(room, winnersOf(players, after, chain.payout), after);
+    } catch (e) { console.warn('arena tick', room.pda, (e as Error).message); }
+  }
+}
+
+/**
+ * Everyone ranked: still standing first, then by the round they went out in (later is better), and inside a round by
+ * that round's score. With a payout table the paid places are the top of this list; without one, everyone standing.
+ */
+export function standings(players: string[], rounds: { scores: Score[] }[]): string[] {
+  const outAt = (w: string) => { const i = rounds.findIndex((r) => r.scores.some((x) => x.wallet === w && x.out)); return i < 0 ? Infinity : i; };
+  const scoreIn = (w: string, i: number) => { const x = rounds[Math.min(i, rounds.length - 1)]?.scores.find((y) => y.wallet === w); return (x?.trades ? 1e9 : 0) + (x?.pct ?? 0) + (x?.pick?.result === 'won' ? 1 : 0); };
+  return [...players].sort((a, b) => {
+    const oa = outAt(a), ob = outAt(b);
+    if (oa !== ob) return ob - oa;
+    const i = oa === Infinity ? rounds.length - 1 : oa;
+    return scoreIn(b, i) - scoreIn(a, i);
+  });
+}
+function winnersOf(players: string[], rounds: { scores: Score[] }[], payout: number[]) {
+  const ranked = standings(players, rounds);
+  if (payout.length) return ranked.slice(0, Math.min(payout.length, players.length));
+  return aliveAfter(players, rounds).slice(0, 16);
+}
+
+async function settle(room: RoomRow, winners: string[], rounds: unknown) {
+  const results = JSON.stringify({ room: room.pda, winners, rounds });
+  const hash = createHash('sha256').update(results).digest();
+  const r = await resolverKey();
+  const roomA = address(room.pda);
+  const metas: Meta[] = [[r.address, AccountRole.READONLY_SIGNER], [roomA, AccountRole.WRITABLE], [await vaultPda(roomA), AccountRole.READONLY]];
+  for (const w of winners) metas.push([await entryPda(roomA, w), AccountRole.READONLY]);
+  const data = u8s(disc('settle'), u32(winners.length), ...winners.map((w) => enc.encode(address(w))), hash);
+  const sig = await sendServer([ix(ARENA_PROGRAM, metas, data)]);
+  db.prepare('UPDATE rooms SET settle_sig = ?, results_hash = ? WHERE pda = ?').run(sig, hash.toString('hex'), room.pda);
+  writeFileSync(`${DIR}arena-results-${room.pda}.json`, results);
+  chainCache.delete(room.pda);
+}
+const u32 = (n: number) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
+
+let started = false;
+export function startArena() {
+  if (started || !existsSync(DIR + 'resolver.json')) return;
+  started = true;
+  arenaMint().catch((e) => console.warn('arena mint', (e as Error).message));
+  const loop = () => tick().catch((e) => console.warn('arena', e)).finally(() => setTimeout(loop, 30_000));
+  setTimeout(loop, 5000);
+}
+
+// ---------------- what the page reads ----------------
+async function roomView(row: RoomRow, viewer?: string) {
+  const { room: chain, entries } = await chainState(row.pda).catch(() => ({ room: null, entries: [] as { player: string; claimed: boolean }[] }));
+  const players = entries.map((e) => e.player);
+  const rounds = roundsOf(row.pda);
+  const alive = aliveAfter(players, rounds);
+  const t = now();
+  const k = rounds.length;
+  const r0 = row.start_ts + k * row.round_secs, r1 = r0 + row.round_secs;
+  let live: Score[] | null = null;
+  if (chain && !chain.settled && k < row.rounds && alive.length > 1 && t >= r0 && t < r1 + 600) {
+    live = row.mode === 0 ? await liveTrading(row, k, alive, Math.min(t, r1)) : (await scorePicks(row, k, alive)).s;
+  }
+  // picks stay hidden until the round they are for has started
+  const myPick = viewer ? (db.prepare('SELECT market, is_yes, title FROM picks WHERE room = ? AND round = ? AND wallet = ?').get(row.pda, k, viewer) as any) : null;
+  const status = !chain ? 'pending' : chain.cancelled ? 'cancelled' : chain.settled ? 'settled' : t < row.start_ts ? 'open' : (t >= chain.startTs && players.length < 2) ? 'void' : t < row.end_ts || k < row.rounds ? 'live' : 'ending';
+  return {
+    pda: row.pda, title: row.title, mode: row.mode === 0 ? 'trading' : 'picks', entry: row.entry, maxPlayers: row.max_players, private: !!row.private,
+    startTs: row.start_ts, roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
+    players: entries.map((e) => ({ wallet: e.player, claimed: e.claimed, alive: alive.includes(e.player) })),
+    pot: chain ? chain.entryFee * chain.players : 0, round: Math.min(k, row.rounds), roundStart: r0, roundEnd: r1,
+    results: rounds, live, winners: chain?.winners ?? [], amounts: chain?.amounts ?? [], payout: chain?.payout ?? [], settleDeadline: chain?.settleDeadline ?? null,
+    settleSig: row.settle_sig, resultsHash: row.results_hash, myPick: myPick ? { market: myPick.market, isYes: !!myPick.is_yes, title: myPick.title } : null,
+  };
+}
+const liveCache = new Map<string, { at: number; v: Score[] }>();
+async function liveTrading(row: RoomRow, k: number, alive: string[], t1: number) {
+  const key = `${row.pda}:${k}`, hit = liveCache.get(key);
+  if (hit && Date.now() - hit.at < 30_000) return hit.v;
+  const v = cutTrading(await scoreTrading(row, k, alive, t1)).map((x) => ({ ...x, why: x.out ? (x.trades ? 'Would be out now' : 'No trade yet') : x.why }));
+  liveCache.set(key, { at: Date.now(), v });
+  return v;
+}
+
+// ---------------- HTTP ----------------
+const isKey = (s: unknown): s is string => typeof s === 'string' && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s);
+function verifySig(pubkey: string, message: string, sigB64: string) {
+  const key = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(enc.encode(address(pubkey)))]), format: 'der', type: 'spki' });
+  return verify(null, Buffer.from(message, 'utf8'), key, Buffer.from(sigB64, 'base64'));
+}
+export const pickMessage = (room: string, round: number, market: string, isYes: boolean) => `Arena pick\nroom: ${room}\nround: ${round + 1}\nmarket: ${market}\nside: ${isYes ? 'YES' : 'NO'}`;
+
+type Out = { code: number; body: unknown };
+const ok = (body: unknown): Out => ({ code: 200, body });
+const bad = (error: string, code = 400): Out => ({ code, body: { error } });
+const faucetIp = new Map<string, number>();
+
+export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: IncomingMessage) => Promise<any>): Promise<Out | null> {
+  const p = url.pathname;
+  if (!p.startsWith('/api/arena')) return null;
+  const method = req.method ?? 'GET';
+  try {
+    if (p === '/api/arena/config') return ok({ program: ARENA_PROGRAM, mint: await arenaMint(), cluster: 'devnet', resolver: (await resolverKey()).address });
+    if (p === '/api/arena/rooms' && method === 'GET') {
+      const rows = db.prepare('SELECT * FROM rooms WHERE created_ms > ? ORDER BY start_ts DESC LIMIT 60').all(Date.now() - 14 * 86400_000) as unknown as RoomRow[];
+      const views = await Promise.all(rows.map((r) => roomView(r).catch(() => null)));
+      return ok({ rooms: views.filter((v) => v && v.status !== 'pending') });
+    }
+    const one = /^\/api\/arena\/rooms\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(p);
+    if (one && method === 'GET') {
+      const row = roomRow(one[1]);
+      if (!row) return bad('No such room.', 404);
+      const viewer = url.searchParams.get('wallet') ?? undefined;
+      return ok(await roomView(row, isKey(viewer) ? viewer : undefined));
+    }
+    const mk = /^\/api\/arena\/markets\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(p);
+    if (mk) {
+      const row = roomRow(mk[1]);
+      if (!row || row.mode !== 1) return bad('No such picks room.', 404);
+      const k = roundsOf(row.pda).length;
+      const r0 = row.start_ts + k * row.round_secs, r1 = r0 + row.round_secs;
+      const list = pmMarkets().filter((m) => m.closeTime / 1000 > Math.max(r0, now()) && m.closeTime / 1000 <= r1)
+        .slice(0, 150)
+        .map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, yes: m.yesLabel ?? 'Yes', no: m.noLabel ?? 'No', closeTime: m.closeTime, icon: m.icon, category: m.category }));
+      return ok({ round: k, roundStart: r0, roundEnd: r1, markets: list });
+    }
+    const res = /^\/api\/arena\/results\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(p);
+    if (res) { const f = `${DIR}arena-results-${res[1]}.json`; return existsSync(f) ? ok(JSON.parse(readFileSync(f, 'utf8'))) : bad('Not settled yet.', 404); }
+    const bal = /^\/api\/arena\/balance\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(p);
+    if (bal) {
+      const a: any = await rawRpc('getTokenAccountBalance', [await ataOf(bal[1]), { commitment: 'confirmed' }]).catch(() => null);
+      return ok({ usd: a?.value?.uiAmount ?? 0 });
+    }
+    const chatGet = /^\/api\/arena\/chat\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(p);
+    if (chatGet && method === 'GET') {
+      const after = Number(url.searchParams.get('after') ?? 0) || 0;
+      const rows = after
+        ? db.prepare('SELECT id, wallet, body, at_ms FROM chat WHERE room = ? AND id > ? ORDER BY id LIMIT 200').all(chatGet[1], after)
+        : (db.prepare('SELECT id, wallet, body, at_ms FROM chat WHERE room = ? ORDER BY id DESC LIMIT 100').all(chatGet[1]) as any[]).reverse();
+      return ok({ messages: rows });
+    }
+    if (method !== 'POST') return bad('Not found.', 404);
+    const b = await readBody(req);
+
+    // ---- chat: sign a plain message once (not a transaction), then post with the token ----
+    if (p === '/api/arena/chat-auth/message') {
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
+      const message = `Sign in to the arena chat.\nThis proves you own this wallet. It is not a transaction and moves no funds.\nwallet: ${b.wallet}\nnonce: ${randomBytes(12).toString('hex')}`;
+      db.prepare('INSERT OR REPLACE INTO chat_nonces (wallet, message, expires_ms) VALUES (?, ?, ?)').run(b.wallet, message, Date.now() + 10 * 60_000);
+      return ok({ message });
+    }
+    if (p === '/api/arena/chat-auth/verify') {
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
+      const n = db.prepare('SELECT message, expires_ms FROM chat_nonces WHERE wallet = ?').get(b.wallet) as { message: string; expires_ms: number } | undefined;
+      if (!n || n.expires_ms < Date.now()) return bad('The sign-in message expired: try again.');
+      if (!verifySig(b.wallet, n.message, String(b.signature ?? ''))) return bad('The signature does not match.', 403);
+      db.prepare('DELETE FROM chat_nonces WHERE wallet = ?').run(b.wallet);
+      const token = randomBytes(24).toString('base64url');
+      db.prepare('INSERT INTO chat_sessions (token, wallet, expires_ms) VALUES (?, ?, ?)').run(token, b.wallet, Date.now() + 14 * 86400_000);
+      return ok({ token });
+    }
+    const chatPost = /^\/api\/arena\/chat\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(p);
+    if (chatPost) {
+      const sess = db.prepare('SELECT wallet, expires_ms FROM chat_sessions WHERE token = ?').get(String(req.headers['x-arena-token'] ?? '')) as { wallet: string; expires_ms: number } | undefined;
+      if (!sess || sess.expires_ms < Date.now()) return bad('Sign in to chat.', 401);
+      if (!roomRow(chatPost[1])) return bad('No such room.', 404);
+      const body = String(b.body ?? '').replace(/\s+/g, ' ').trim().slice(0, 280);
+      if (!body) return bad('Write something first.');
+      const last = (db.prepare('SELECT MAX(at_ms) t FROM chat WHERE wallet = ?').get(sess.wallet) as { t: number | null }).t ?? 0;
+      if (Date.now() - last < 1500) return bad('Slow down a little.', 429);
+      const r = db.prepare('INSERT INTO chat (room, wallet, body, at_ms) VALUES (?, ?, ?, ?)').run(chatPost[1], sess.wallet, body, Date.now());
+      return ok({ id: Number(r.lastInsertRowid) });
+    }
+
+    if (p === '/api/arena/faucet') {
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
+      const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0].trim();
+      const last = (db.prepare('SELECT at_ms FROM faucet WHERE wallet = ?').get(b.wallet) as { at_ms: number } | undefined)?.at_ms ?? 0;
+      if (Date.now() - last < 10 * 60_000 || Date.now() - (faucetIp.get(ip) ?? 0) < 60_000) return bad('Test dollars are handed out once every 10 minutes.', 429);
+      const r = await resolverKey(), mint = await arenaMint(), ata = await ataOf(b.wallet);
+      const sig = await sendServer([
+        ix(ATA, [[r.address, AccountRole.WRITABLE_SIGNER], [ata, AccountRole.WRITABLE], [address(b.wallet), AccountRole.READONLY], [mint, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY], [TOKEN, AccountRole.READONLY]], new Uint8Array([1])),
+        ix(TOKEN, [[mint, AccountRole.WRITABLE], [ata, AccountRole.WRITABLE], [r.address, AccountRole.READONLY_SIGNER]], u8s([7], u64(100n * 10n ** BigInt(DECIMALS)))),
+      ]);
+      db.prepare('INSERT OR REPLACE INTO faucet (wallet, at_ms) VALUES (?, ?)').run(b.wallet, Date.now());
+      faucetIp.set(ip, Date.now());
+      return ok({ signature: sig });
+    }
+
+    if (p === '/api/arena/create') {
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
+      const title = String(b.title ?? '').trim().slice(0, 60) || 'Arena room';
+      const mode = b.mode === 'picks' ? 1 : 0;
+      const entry = Math.round(Number(b.entry) * 100) / 100;
+      const maxPlayers = Math.round(Number(b.maxPlayers));
+      const roundSecs = Math.round(Number(b.roundMins) * 60);
+      const rounds = Math.round(Number(b.rounds));
+      const startTs = now() + Math.round(Number(b.startInMins) * 60);
+      if (!(entry >= 1 && entry <= 1000)) return bad('Entry must be between 1 and 1,000 test dollars.');
+      if (!(maxPlayers >= 2 && maxPlayers <= 64)) return bad('A room takes 2 to 64 players.');
+      if (!(roundSecs >= (mode === 0 ? 15 * 60 : 3600) && roundSecs <= 7 * 86400)) return bad(mode === 0 ? 'Rounds last 15 minutes to 7 days.' : 'Picks rounds last 1 hour to 7 days.');
+      if (!(rounds >= 1 && rounds <= 10)) return bad('1 to 10 rounds.');
+      if (!(Number(b.startInMins) >= 2 && Number(b.startInMins) <= 7 * 1440)) return bad('The room starts 2 minutes to 7 days from now.');
+      // payout by place: winner takes all, top 3 (50/30/20), or split evenly among whoever is left
+      const PAYOUTS: Record<string, number[]> = { winner: [10000], top3: [5000, 3000, 2000], top5: [4000, 2500, 1500, 1200, 800], even: [] };
+      const payout = PAYOUTS[String(b.payout ?? 'top3')];
+      if (!payout) return bad('Unknown payout.');
+      const pass = String(b.password ?? '');
+      if (pass && pass.length < 4) return bad('A password needs at least 4 characters.');
+      const endTs = startTs + rounds * roundSecs;
+      const id = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
+      const roomA = await roomPda(b.wallet, id);
+      const r = await resolverKey(), mint = await arenaMint();
+      const args = u8s(u64(id), u64(BigInt(Math.round(entry * 10 ** DECIMALS))), u16(maxPlayers), [mode, pass ? 1 : 0], i64(startTs), i64(endTs), i64(Math.max(3600, Math.min(86400, roundSecs))), u32(payout.length), ...payout.map(u16));
+      const tx = await build([ix(ARENA_PROGRAM, [
+        [r.address, AccountRole.WRITABLE_SIGNER], [address(b.wallet), AccountRole.READONLY_SIGNER], [mint, AccountRole.READONLY], [roomA, AccountRole.WRITABLE],
+        [await vaultPda(roomA), AccountRole.WRITABLE], [TOKEN, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY],
+      ], u8s(disc('create_room'), args))]);
+      db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(roomA, id.toString(), b.wallet, title, mode, entry, maxPlayers, pass ? 1 : 0, pass ? hashPass(pass) : null, startTs, roundSecs, rounds, endTs, Date.now());
+      return ok({ tx, room: roomA });
+    }
+
+    if (p === '/api/arena/join' || p === '/api/arena/leave' || p === '/api/arena/claim' || p === '/api/arena/refund') {
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
+      const row = isKey(b.room) ? roomRow(b.room) : undefined;
+      if (!row) return bad('No such room.', 404);
+      const r = await resolverKey(), roomA = address(row.pda), player = address(b.wallet), ata = await ataOf(b.wallet);
+      const vault = await vaultPda(roomA), entry = await entryPda(roomA, b.wallet);
+      if (p === '/api/arena/join') {
+        if (row.pass && !passOk(String(b.password ?? ''), row.pass)) return bad('Wrong password.', 403);
+        const bal: any = await rawRpc('getTokenAccountBalance', [ata, { commitment: 'confirmed' }]).catch(() => null);
+        if ((bal?.value?.uiAmount ?? 0) < row.entry) return bad(`You need ${row.entry} test dollars: take some from the faucet first.`);
+        const tx = await build([ix(ARENA_PROGRAM, [
+          [r.address, AccountRole.WRITABLE_SIGNER], [player, AccountRole.READONLY_SIGNER], [roomA, AccountRole.WRITABLE], [vault, AccountRole.WRITABLE], [ata, AccountRole.WRITABLE],
+          [entry, AccountRole.WRITABLE], [row.private ? r.address : ARENA_PROGRAM, row.private ? AccountRole.READONLY_SIGNER : AccountRole.READONLY], [TOKEN, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY],
+        ], disc('join'))]);
+        return ok({ tx });
+      }
+      if (p === '/api/arena/leave') {
+        return ok({ tx: await build([ix(ARENA_PROGRAM, [[player, AccountRole.READONLY_SIGNER], [r.address, AccountRole.WRITABLE], [roomA, AccountRole.WRITABLE], [vault, AccountRole.WRITABLE], [ata, AccountRole.WRITABLE], [entry, AccountRole.WRITABLE], [TOKEN, AccountRole.READONLY]], disc('leave'))]) });
+      }
+      const name = p === '/api/arena/claim' ? 'claim' : 'refund';
+      return ok({ tx: await build([ix(ARENA_PROGRAM, [[player, AccountRole.READONLY_SIGNER], [roomA, AccountRole.READONLY], [vault, AccountRole.WRITABLE], [ata, AccountRole.WRITABLE], [entry, AccountRole.WRITABLE], [TOKEN, AccountRole.READONLY]], disc(name))]) });
+    }
+
+    if (p === '/api/arena/send') {
+      const tx = String(b.tx ?? '');
+      if (!/^[A-Za-z0-9+/=]{100,3000}$/.test(tx)) return bad('Bad transaction.');
+      // only transactions for the arena (and the token programs) go out from here
+      const raw = Buffer.from(tx, 'base64');
+      if (!raw.includes(Buffer.from(enc.encode(ARENA_PROGRAM)))) return bad('Not an arena transaction.');
+      const sig = await sendRaw(tx);
+      if (isKey(b.room)) chainCache.delete(b.room);
+      return ok({ signature: sig });
+    }
+
+    if (p === '/api/arena/pick') {
+      const row = isKey(b.room) ? roomRow(b.room) : undefined;
+      if (!row || row.mode !== 1) return bad('No such picks room.', 404);
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
+      const { entries } = await chainState(row.pda);
+      if (!entries.some((e) => e.player === b.wallet)) return bad('Join the room first.');
+      const k = roundsOf(row.pda).length;
+      const r0 = row.start_ts + k * row.round_secs, r1 = r0 + row.round_secs;
+      if (k >= row.rounds) return bad('The room is over.');
+      if (now() >= r0) return bad(`Picks for round ${k + 1} closed when it started.`);
+      if (!aliveAfter(entries.map((e) => e.player), roundsOf(row.pda)).includes(b.wallet)) return bad('You are out of this room.');
+      const m = pmMarket(String(b.market ?? ''));
+      if (!m) return bad('That market is not open on Polymarket.');
+      if (!(m.closeTime && m.closeTime / 1000 > r0 && m.closeTime / 1000 <= r1)) return bad('Pick a market that ends during this round.');
+      const isYes = !!b.isYes;
+      if (!verifySig(b.wallet, pickMessage(row.pda, k, m.marketId, isYes), String(b.signature ?? ''))) return bad('The signature does not match.', 403);
+      const title = `${m.eventTitle}${m.title && m.title !== m.eventTitle ? ` · ${m.title}` : ''} · ${isYes ? m.yesLabel ?? 'Yes' : m.noLabel ?? 'No'}`;
+      db.prepare('INSERT OR REPLACE INTO picks (room, round, wallet, market, is_yes, title, at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)').run(row.pda, k, b.wallet, m.marketId, isYes ? 1 : 0, title, Date.now());
+      return ok({ ok: true, round: k, title });
+    }
+    return bad('Not found.', 404);
+  } catch (e) {
+    return bad((e as Error).message, 502);
+  }
+}
