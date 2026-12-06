@@ -116,7 +116,7 @@ function Standings({ r, me }: { r: Room; me: string | null }) {
     : [...r.players].sort((a, b) => outAt(b.wallet) - outAt(a.wallet) || (last(b.wallet)?.pct ?? 0) - (last(a.wallet)?.pct ?? 0));
   return (
     <div className="stand" style={{ ['--cols' as string]: Math.max(1, cols.length) }}>
-      <div className="stand-r stand-h"><span>#</span><span>Player</span>{cols.length ? cols.map((c) => <span key={c.round}>Round {c.round + 1}{c.live && <span className="live"> live</span>}</span>) : <span>Round 1</span>}</div>
+      <div className="stand-r stand-h"><span>#</span><span>Player</span>{cols.length ? cols.map((c) => <span key={c.round}>Round {c.round + 1}{c.live && <span className="live">live</span>}</span>) : <span>Round 1</span>}</div>
       {rows.map((p, i) => {
         const o = outAt(p.wallet);
         const won = r.winners.indexOf(p.wallet);
@@ -178,7 +178,7 @@ function Structure({ r, now }: { r: Room; now: number }) {
             const cur = now >= a && now < b && r.status === 'live';
             return (
               <tr key={i} className={cur ? 'cur' : now >= b ? 'done' : ''}>
-                <td className="num">{i + 1}{cur && <span className="live"> now</span>}</td>{waiting ? <><td className="muted">{i === 0 ? 'At the start' : `+${len(i * r.roundSecs)}`}</td><td className="muted">+{len((i + 1) * r.roundSecs)}</td></> : <><td className="num">{startLabel(a)}</td><td className="num">{startLabel(b)}</td></>}
+                <td className="num">{i + 1}{cur && <span className="live">now</span>}</td>{waiting ? <><td className="muted">{i === 0 ? 'At the start' : `+${len(i * r.roundSecs)}`}</td><td className="muted">+{len((i + 1) * r.roundSecs)}</td></> : <><td className="num">{startLabel(a)}</td><td className="num">{startLabel(b)}</td></>}
                 <td className="muted">{r.mode === 'trading' ? 'No trade, then the bottom half by return' : 'Wrong pick or no pick'}</td>
               </tr>
             );

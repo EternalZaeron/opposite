@@ -39,9 +39,9 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
   const findSeat = () => {
     const free = rooms.filter((r) => r.status === 'open' && r.players.length < r.maxPlayers && !(wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey)))
       .sort((a, b) => Number(a.hostStart) - Number(b.hostStart) || a.startTs - b.startTs)[0];
+    if (free) { location.hash = `#/room/${free.pda}`; return; }
     setGame('all'); setMine(false); setShow('upcoming'); setTouched(true);
-    if (free) setSel(free.pda);
-    requestAnimationFrame(() => document.getElementById(free ? `row-${free.pda}` : 'rooms')?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
+    document.getElementById('rooms')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
   return (
@@ -52,7 +52,7 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
         <p>Everyone pays the same buy-in. Each round the weaker half is out: by the return on your own Phoenix perps, or by a wrong call on Polymarket. Whoever is left is paid by place.</p>
         <div className="hero-act">
           <button className="btn gold" onClick={() => setCreating(true)}>Create a room</button>
-          {counts.upcoming > 0 && <button className="btn ghost" onClick={findSeat}>Find a seat</button>}
+          {counts.upcoming > 0 && <button className="btn ghost" onClick={findSeat} title="Opens the soonest room with a free seat">Find a seat</button>}
         </div>
         <div className="hero-stats">
           <div><span>Registering</span><b>{counts.upcoming}</b></div>

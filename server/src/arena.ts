@@ -409,7 +409,7 @@ const liveCache = new Map<string, { at: number; v: Score[] }>();
 async function liveTrading(row: RoomRow, k: number, alive: string[], t1: number) {
   const key = `${row.pda}:${k}`, hit = liveCache.get(key);
   if (hit && Date.now() - hit.at < 30_000) return hit.v;
-  const v = cutTrading(await scoreTrading(row, k, alive, t1)).map((x) => ({ ...x, why: x.out ? (x.trades ? 'Would be out now' : 'No trade yet') : x.why }));
+  const v = cutTrading(await scoreTrading(row, k, alive, t1)).map((x) => ({ ...x, why: x.out ? (x.trades ? 'Would be out now' : 'No trade yet') : x.trades ? x.why : 'No trade yet' }));
   liveCache.set(key, { at: Date.now(), v });
   return v;
 }
