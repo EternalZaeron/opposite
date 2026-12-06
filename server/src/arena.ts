@@ -747,12 +747,15 @@ export function standings(players: string[], rounds: { scores: Score[] }[]): str
   });
 }
 function winnersOf(players: string[], rounds: { scores: Score[] }[], payout: number[], room?: string) {
-  // test players never take a paid place (nobody holds their keys, so their share would be stuck)
+  // test players rank below every real player; the program needs exactly min(places, players) winners, so a test player
+  // only takes a place when there are fewer real players than places (its share is devnet test dollars)
   const bots = new Set(room ? (db.prepare('SELECT wallet FROM bots WHERE room = ?').all(room) as { wallet: string }[]).map((x) => x.wallet) : []);
-  players = players.filter((w) => !bots.has(w));
-  const ranked = standings(players, rounds);
+  const order = standings(players, rounds);
+  const ranked = [...order.filter((w) => !bots.has(w)), ...order.filter((w) => bots.has(w))];
   if (payout.length) return ranked.slice(0, Math.min(payout.length, players.length));
-  return aliveAfter(players, rounds);
+  // even split: everyone still standing (a test player only if no real player is)
+  const left = aliveAfter(players, rounds);
+  return left.some((w) => !bots.has(w)) ? left.filter((w) => !bots.has(w)) : left;
 }
 
 /** the settle landed but its confirmation timed out: rebuild the same results (same winners, same rounds, same hash) */
@@ -937,7 +940,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
           .map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, yes: m.yesLabel ?? 'Yes', no: m.noLabel ?? 'No', closeTime: m.closeTime, icon: m.icon, category: m.category }));
         return ok({ round: k, roundStart: r0, roundEnd: r1, markets: list, real: true });
       }
-      const list = pmMarkets().filter((m) => m.closeTime / 1000 > Math.max(r0, now()) && m.closeTime / 1000 <= r1 && m.yesPrice != null && m.yesPrice >= 0.05 && m.yesPrice <= 0.95 && catOk(row, m) && !(m.startTime && m.startTime < r0))
+      const list = pmMarkets().filter((m) => m.closeTime / 1000 > Math.max(r0, now()) && m.closeTime / 1000 <= r1 && m.yesPrice != null && m.yesPrice >= 0.05 && m.yesPrice <= 0.95 && catOk(row, m) && !(m.startTime && (m.startTime < r0 || Math.abs(m.closeTime / 1000 - m.startTime - row.round_secs) > 5)))
         .slice(0, 150)
         .map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, yes: m.yesLabel ?? 'Yes', no: m.noLabel ?? 'No', closeTime: m.closeTime, icon: m.icon, category: m.category, yesPrice: m.yesPrice }));
       return ok({ round: k, roundStart: r0, roundEnd: r1, markets: list });
@@ -1210,7 +1213,8 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       if (String(b.payout) === 'even' && maxPlayers > 14) return bad('An even split pays at most 14 players: pick a payout table for bigger rooms.');
       if (!(entry >= 1 && entry <= 1000)) return bad('Entry must be between 1 and 1,000 test dollars.');
       if (!(maxPlayers >= 2 && maxPlayers <= 64)) return bad('A room takes 2 to 64 players.');
-      const minRound = mode === 0 || !pickCat || pickCat === 'crypto' ? 15 * 60 : 3600;
+      const quick = b.unlisted === true; // test rooms only: short rounds to run a whole room in minutes
+      const minRound = quick ? (mode === 0 ? 120 : 300) : mode === 0 || !pickCat || pickCat === 'crypto' ? 15 * 60 : 3600;
       if (!(roundSecs >= minRound && roundSecs <= 7 * 86400)) return bad(mode === 0 ? 'Rounds last 15 minutes to 7 days.' : minRound < 3600 ? 'Picks rounds last 15 minutes to 7 days.' : 'Sports picks rounds last 1 hour to 7 days.');
       if (!(rounds >= 1 && rounds <= 10)) return bad('1 to 10 rounds.');
       if (!hostStart && !(Number(b.startInMins) >= 2 && Number(b.startInMins) <= 7 * 1440)) return bad('The room starts 2 minutes to 7 days from now.');

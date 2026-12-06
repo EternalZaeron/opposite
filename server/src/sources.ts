@@ -66,7 +66,7 @@ export function startSources() {
 }
 // ---- crypto Up or Down: 15-minute, hourly and 4-hour windows for BTC, ETH, SOL, XRP, read series by series ----
 // (they trade little each, so the volume-sorted list above never reaches them)
-const UPDOWN_SLUGS = ['btc', 'eth', 'sol', 'solana', 'xrp'].flatMap((c) => ['15m', 'hourly', '4h'].map((w) => `${c}-up-or-down-${w}`));
+const UPDOWN_SLUGS = ['btc', 'eth', 'sol', 'solana', 'xrp'].flatMap((c) => ['5m', '15m', 'hourly', '4h'].map((w) => `${c}-up-or-down-${w}`));
 let seriesIds: { at: number; ids: string[] } = { at: 0, ids: [] };
 let updown = new Map<string, PmMarket>();
 async function refreshUpDown() {
