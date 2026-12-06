@@ -257,3 +257,36 @@ fn fewer_players_than_places_scales_the_table() {
     assert_eq!(t.balance(&ba), 50 * 1_000_000 - FEE + 2 * FEE * 5 / 8);
     assert_eq!(t.balance(&aa), 50 * 1_000_000 - FEE + 2 * FEE * 3 / 8);
 }
+
+#[test]
+fn the_host_starts_the_room_early() {
+    let mut t = T::new();
+    let creator = Keypair::new();
+    let room = t.create(&creator, 20, false, 86_400, 3600).unwrap();
+    let start = |t: &mut T, who: &Keypair| {
+        let ix = Instruction::new_with_bytes(arena::id(), &arena::instruction::StartNow {}.data(),
+            arena::accounts::StartNow { creator: who.pubkey(), room }.to_account_metas(None));
+        t.send(vec![ix], &[who])
+    };
+    let (a, aa) = t.player(20 * 1_000_000);
+    t.join(room, &a, aa, false).unwrap();
+    assert!(start(&mut t, &creator).is_err(), "started with one player");
+    let (b, ba) = t.player(20 * 1_000_000);
+    t.join(room, &b, ba, false).unwrap();
+    assert!(start(&mut t, &b).is_err(), "a player who is not the host started it");
+    t.warp(t.now() + 120);
+    start(&mut t, &creator).unwrap();
+    let r = t.room(&room);
+    assert_eq!(r.start_ts, t.now());
+    assert_eq!(r.end_ts, t.now() + 3600);
+    assert_eq!(r.settle_deadline, r.end_ts + 600);
+    // started: nobody can join or start it again, and it settles after the new end
+    let (c, ca) = t.player(20 * 1_000_000);
+    assert!(t.join(room, &c, ca, false).is_err(), "joined after the start");
+    t.warp(t.now() + 1);
+    assert!(start(&mut t, &creator).is_err(), "started twice");
+    t.warp(r.end_ts + 1);
+    t.settle(room, &[a.pubkey()], None).unwrap();
+    t.payout(false, room, &a, aa).unwrap();
+    assert_eq!(t.balance(&aa), 20 * 1_000_000 + FEE);
+}

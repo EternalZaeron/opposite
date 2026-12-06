@@ -184,7 +184,8 @@ CREATE INDEX IF NOT EXISTS chat_by_room ON chat (room, id);
 CREATE TABLE IF NOT EXISTS chat_nonces (wallet TEXT PRIMARY KEY, message TEXT NOT NULL, expires_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS chat_sessions (token TEXT PRIMARY KEY, wallet TEXT NOT NULL, expires_ms INTEGER NOT NULL);
 `);
-interface RoomRow { pda: string; id: string; creator: string; title: string; mode: number; entry: number; max_players: number; private: number; pass: string | null; start_ts: number; round_secs: number; rounds: number; end_ts: number; created_ms: number; settle_sig: string | null; results_hash: string | null }
+try { db.exec('ALTER TABLE rooms ADD COLUMN host_start INTEGER NOT NULL DEFAULT 0'); } catch { /* already there */ }
+interface RoomRow { host_start: number; pda: string; id: string; creator: string; title: string; mode: number; entry: number; max_players: number; private: number; pass: string | null; start_ts: number; round_secs: number; rounds: number; end_ts: number; created_ms: number; settle_sig: string | null; results_hash: string | null }
 const roomRow = (pda: string) => db.prepare('SELECT * FROM rooms WHERE pda = ?').get(pda) as RoomRow | undefined;
 
 const hashPass = (p: string) => { const salt = randomBytes(12).toString('hex'); return `${salt}:${scryptSync(p, salt, 32).toString('hex')}`; };
@@ -283,6 +284,9 @@ function aliveAfter(players: string[], rounds: { scores: Score[] }[]) {
 
 async function tick() {
   const t = now();
+  for (const w of db.prepare('SELECT * FROM rooms WHERE host_start = 1 AND settle_sig IS NULL AND start_ts > ?').all(t) as unknown as RoomRow[]) {
+    try { syncStart(w, (await chainState(w.pda, 5000)).room); } catch { /* next tick */ }
+  }
   const live = db.prepare('SELECT * FROM rooms WHERE settle_sig IS NULL AND start_ts <= ? AND end_ts + 86400 > ?').all(t + 60, t) as unknown as RoomRow[];
   for (const room of live) {
     try {
@@ -368,9 +372,17 @@ export function startArena() {
   setTimeout(loop, 5000);
 }
 
+/** a host who starts early moves the room's times on chain: follow them */
+function syncStart(row: RoomRow, chain: ChainRoom | null): RoomRow {
+  if (!chain || chain.startTs === row.start_ts) return row;
+  db.prepare('UPDATE rooms SET start_ts = ?, end_ts = ? WHERE pda = ?').run(chain.startTs, chain.endTs, row.pda);
+  return { ...row, start_ts: chain.startTs, end_ts: chain.endTs };
+}
+
 // ---------------- what the page reads ----------------
-async function roomView(row: RoomRow, viewer?: string) {
-  const { room: chain, entries } = await chainState(row.pda).catch(() => ({ room: null, entries: [] as { player: string; claimed: boolean }[] }));
+async function roomView(row0: RoomRow, viewer?: string) {
+  const { room: chain, entries } = await chainState(row0.pda).catch(() => ({ room: null, entries: [] as { player: string; claimed: boolean }[] }));
+  const row = syncStart(row0, chain);
   const players = entries.map((e) => e.player);
   const rounds = roundsOf(row.pda);
   const alive = aliveAfter(players, rounds);
@@ -386,7 +398,7 @@ async function roomView(row: RoomRow, viewer?: string) {
   const status = !chain ? 'pending' : chain.cancelled ? 'cancelled' : chain.settled ? 'settled' : t < row.start_ts ? 'open' : (t >= chain.startTs && players.length < 2) ? 'void' : t < row.end_ts || k < row.rounds ? 'live' : 'ending';
   return {
     pda: row.pda, title: row.title, mode: row.mode === 0 ? 'trading' : 'picks', entry: row.entry, maxPlayers: row.max_players, private: !!row.private,
-    startTs: row.start_ts, roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
+    startTs: row.start_ts, hostStart: !!row.host_start, roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
     players: entries.map((e) => ({ wallet: e.player, claimed: e.claimed, alive: alive.includes(e.player) })),
     pot: chain ? chain.entryFee * chain.players : 0, round: Math.min(k, row.rounds), roundStart: r0, roundEnd: r1,
     results: rounds, live, winners: chain?.winners ?? [], amounts: chain?.amounts ?? [], payout: chain?.payout ?? [], settleDeadline: chain?.settleDeadline ?? null,
@@ -515,12 +527,14 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const maxPlayers = Math.round(Number(b.maxPlayers));
       const roundSecs = Math.round(Number(b.roundMins) * 60);
       const rounds = Math.round(Number(b.rounds));
-      const startTs = now() + Math.round(Number(b.startInMins) * 60);
+      // 0 = the host starts it with a button; until then it waits (at most a day, then it starts by itself)
+      const hostStart = Number(b.startInMins) === 0;
+      const startTs = now() + (hostStart ? 86400 : Math.round(Number(b.startInMins) * 60));
       if (!(entry >= 1 && entry <= 1000)) return bad('Entry must be between 1 and 1,000 test dollars.');
       if (!(maxPlayers >= 2 && maxPlayers <= 64)) return bad('A room takes 2 to 64 players.');
       if (!(roundSecs >= (mode === 0 ? 15 * 60 : 3600) && roundSecs <= 7 * 86400)) return bad(mode === 0 ? 'Rounds last 15 minutes to 7 days.' : 'Picks rounds last 1 hour to 7 days.');
       if (!(rounds >= 1 && rounds <= 10)) return bad('1 to 10 rounds.');
-      if (!(Number(b.startInMins) >= 2 && Number(b.startInMins) <= 7 * 1440)) return bad('The room starts 2 minutes to 7 days from now.');
+      if (!hostStart && !(Number(b.startInMins) >= 2 && Number(b.startInMins) <= 7 * 1440)) return bad('The room starts 2 minutes to 7 days from now.');
       // payout by place: winner takes all, top 3 (50/30/20), or split evenly among whoever is left
       const PAYOUTS: Record<string, number[]> = { winner: [10000], top3: [5000, 3000, 2000], top5: [4000, 2500, 1500, 1200, 800], even: [] };
       const payout = PAYOUTS[String(b.payout ?? 'top3')];
@@ -536,8 +550,8 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
         [r.address, AccountRole.WRITABLE_SIGNER], [address(b.wallet), AccountRole.READONLY_SIGNER], [mint, AccountRole.READONLY], [roomA, AccountRole.WRITABLE],
         [await vaultPda(roomA), AccountRole.WRITABLE], [TOKEN, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY],
       ], u8s(disc('create_room'), args))]);
-      db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(roomA, id.toString(), b.wallet, title, mode, entry, maxPlayers, pass ? 1 : 0, pass ? hashPass(pass) : null, startTs, roundSecs, rounds, endTs, Date.now());
+      db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms, host_start)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(roomA, id.toString(), b.wallet, title, mode, entry, maxPlayers, pass ? 1 : 0, pass ? hashPass(pass) : null, startTs, roundSecs, rounds, endTs, Date.now(), hostStart ? 1 : 0);
       return ok({ tx, room: roomA });
     }
 
@@ -562,6 +576,19 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       }
       const name = p === '/api/arena/claim' ? 'claim' : 'refund';
       return ok({ tx: await build([ix(ARENA_PROGRAM, [[player, AccountRole.READONLY_SIGNER], [roomA, AccountRole.READONLY], [vault, AccountRole.WRITABLE], [ata, AccountRole.WRITABLE], [entry, AccountRole.WRITABLE], [TOKEN, AccountRole.READONLY]], disc(name))]) });
+    }
+
+    if (p === '/api/arena/start') {
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
+      const row = isKey(b.room) ? roomRow(b.room) : undefined;
+      if (!row) return bad('No such room.', 404);
+      if (row.creator !== b.wallet) return bad('Only the host can start the room.', 403);
+      const { room: chain } = await chainState(row.pda, 0);
+      if (!chain || chain.cancelled || chain.settled || now() >= chain.startTs) return bad('This room has already started.');
+      if (chain.players < 2) return bad('A room needs at least two players to start.');
+      // the resolver pays the fee; the instruction itself only needs the host
+      const tx = await build([ix(ARENA_PROGRAM, [[address(b.wallet), AccountRole.READONLY_SIGNER], [address(row.pda), AccountRole.WRITABLE]], disc('start_now'))]);
+      return ok({ tx });
     }
 
     if (p === '/api/arena/send') {

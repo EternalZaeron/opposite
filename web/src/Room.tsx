@@ -12,7 +12,7 @@ export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) 
   const now = useNow();
   if (!r) return <main className="room"><div className="center-msg">{err ?? 'Loading the room…'}</div></main>;
   const alive = r.players.filter((p) => p.alive).length;
-  const clockFor = r.status === 'open' ? r.startTs : r.status === 'live' ? r.roundEnd : null;
+  const clockFor = r.status === 'open' && !r.hostStart ? r.startTs : r.status === 'live' ? r.roundEnd : null;
 
   return (
     <main className="room">
@@ -29,7 +29,7 @@ export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) 
               <div className="tclock-k">{r.status === 'open' ? 'Starts in' : `Round ${r.round + 1} of ${r.rounds} ends in`}</div>
               <div className="tclock-v num">{clock(clockFor - now)}</div>
             </div>
-          ) : <div className="tstate">{STATE[r.status]}</div>}
+          ) : <div className="tstate">{r.status === 'open' ? 'Waiting for the host to start' : STATE[r.status]}</div>}
         </div>
         </div>
 
@@ -68,13 +68,14 @@ function Actions({ r, wallet, now, reload }: { r: Room; wallet: WalletState; now
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ t: string; sig?: string; bad?: boolean } | null>(null);
   const [pass, setPass] = useState('');
+  const isHost = !!wallet.pubkey && wallet.pubkey === r.creator;
   const me = wallet.pubkey ? r.players.find((p) => p.wallet === wallet.pubkey) : undefined;
   const myPlace = wallet.pubkey ? r.winners.indexOf(wallet.pubkey) : -1;
   const pastDeadline = r.settleDeadline != null && now >= r.settleDeadline && r.status !== 'settled';
   const canRefund = !!me && !me.claimed && (r.status === 'cancelled' || r.status === 'void' || pastDeadline);
   const act = async (name: string, path: string, body: Record<string, unknown> = {}) => {
     setBusy(name); setMsg(null);
-    try { const s = await signAndSend(wallet, path, { room: r.pda, ...body }); setMsg({ t: name === 'join' ? 'You have a seat.' : 'Done.', sig: s.signature }); reload(); } catch (e) { setMsg({ t: (e as Error).message, bad: true }); }
+    try { const s = await signAndSend(wallet, path, { room: r.pda, ...body }); setMsg({ t: name === 'join' ? 'You have a seat.' : name === 'start' ? 'Started: round 1 is on.' : 'Done.', sig: s.signature }); reload(); } catch (e) { setMsg({ t: (e as Error).message, bad: true }); }
     setBusy(null);
   };
   return (
@@ -86,7 +87,8 @@ function Actions({ r, wallet, now, reload }: { r: Room; wallet: WalletState; now
           <button className="btn gold" disabled={!!busy || (r.private && !pass)} onClick={() => act('join', '/api/arena/join', { password: pass })}>{busy === 'join' ? 'Confirm in your wallet…' : `Register · ${money(r.entry)}`}</button>
         </>
       ) : <span className="muted">Every seat is taken.</span>)}
-      {me && r.status === 'open' && <><span className="acts-note">You’re registered. It starts {startLabel(r.startTs)}.</span><button className="btn ghost" disabled={!!busy} onClick={() => act('leave', '/api/arena/leave')}>{busy === 'leave' ? 'Confirm…' : 'Unregister'}</button></>}
+      {isHost && r.status === 'open' && <button className="btn gold" disabled={!!busy || r.players.length < 2} title={r.players.length < 2 ? 'Needs at least two players' : 'Start the first round now'} onClick={() => act('start', '/api/arena/start')}>{busy === 'start' ? 'Confirm in your wallet…' : r.players.length < 2 ? 'Start now · needs 2 players' : `Start now · ${r.players.length} players`}</button>}
+      {me && r.status === 'open' && <><span className="acts-note">{r.hostStart ? (isHost ? 'You’re registered. Start it when everyone is in.' : 'You’re registered. It starts when the host starts it.') : `You’re registered. It starts ${startLabel(r.startTs)}.`}</span><button className="btn ghost" disabled={!!busy} onClick={() => act('leave', '/api/arena/leave')}>{busy === 'leave' ? 'Confirm…' : 'Unregister'}</button></>}
       {me && r.status === 'live' && <span className="acts-note">{me.alive ? (r.mode === 'trading' ? 'You’re in. Trade Phoenix perps from this wallet before the round ends: no trade means out.' : 'You’re in. Pick before the next round starts.') : 'You’re out of this room.'}</span>}
       {myPlace >= 0 && r.status === 'settled' && !me?.claimed && <button className="btn gold" disabled={!!busy} onClick={() => act('claim', '/api/arena/claim')}>{busy === 'claim' ? 'Confirm…' : `Collect ${money(r.amounts[myPlace] ?? 0)} · ${place(myPlace)} place`}</button>}
       {myPlace >= 0 && me?.claimed && <span className="acts-note">You finished {place(myPlace)} and collected {money(r.amounts[myPlace] ?? 0)}.</span>}
@@ -165,6 +167,7 @@ function Payouts({ r }: { r: Room }) {
 
 /** the round schedule, like a blind structure */
 function Structure({ r, now }: { r: Room; now: number }) {
+  const waiting = r.status === 'open' && r.hostStart;
   return (
     <div className="panel">
       <table className="pay big">
@@ -175,7 +178,7 @@ function Structure({ r, now }: { r: Room; now: number }) {
             const cur = now >= a && now < b && r.status === 'live';
             return (
               <tr key={i} className={cur ? 'cur' : now >= b ? 'done' : ''}>
-                <td className="num">{i + 1}{cur && <span className="live"> now</span>}</td><td className="num">{startLabel(a)}</td><td className="num">{startLabel(b)}</td>
+                <td className="num">{i + 1}{cur && <span className="live"> now</span>}</td>{waiting ? <><td className="muted">{i === 0 ? 'At the start' : `+${len(i * r.roundSecs)}`}</td><td className="muted">+{len((i + 1) * r.roundSecs)}</td></> : <><td className="num">{startLabel(a)}</td><td className="num">{startLabel(b)}</td></>}
                 <td className="muted">{r.mode === 'trading' ? 'No trade, then the bottom half by return' : 'Wrong pick or no pick'}</td>
               </tr>
             );

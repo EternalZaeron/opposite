@@ -35,6 +35,15 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
   const picked = list.find((r) => r.pda === sel) ?? list[0] ?? null;
   useEffect(() => { if (picked && picked.pda !== sel) setSel(picked.pda); }, [picked?.pda]); // eslint-disable-line
 
+  // jump to the soonest room that still has a free seat and isn't yours yet
+  const findSeat = () => {
+    const free = rooms.filter((r) => r.status === 'open' && r.players.length < r.maxPlayers && !(wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey)))
+      .sort((a, b) => Number(a.hostStart) - Number(b.hostStart) || a.startTs - b.startTs)[0];
+    setGame('all'); setMine(false); setShow('upcoming'); setTouched(true);
+    if (free) setSel(free.pda);
+    requestAnimationFrame(() => document.getElementById(free ? `row-${free.pda}` : 'rooms')?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
+  };
+
   return (
     <div className="lobby-wrap">
     <section className="hero">
@@ -43,7 +52,7 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
         <p>Everyone pays the same buy-in. Each round the weaker half is out: by the return on your own Phoenix perps, or by a wrong call on Polymarket. Whoever is left is paid by place.</p>
         <div className="hero-act">
           <button className="btn gold" onClick={() => setCreating(true)}>Create a room</button>
-          {counts.upcoming > 0 && <button className="btn ghost" onClick={() => { setShow('upcoming'); setTouched(true); }}>Find a seat</button>}
+          {counts.upcoming > 0 && <button className="btn ghost" onClick={findSeat}>Find a seat</button>}
         </div>
         <div className="hero-stats">
           <div><span>Registering</span><b>{counts.upcoming}</b></div>
@@ -77,7 +86,7 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
             </button>
           ))}
         </div>
-        <div className="grid">
+        <div className="grid" id="rooms">
           <div className="grow-h">
             <span>Start</span><span>Name</span><span>Game</span><span className="r">Buy-in</span><span className="r">Prize pool</span><span className="r">Players</span><span>State</span>
           </div>
@@ -90,14 +99,14 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
             const alive = r.players.filter((p) => p.alive).length;
             const me = wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey);
             return (
-              <button key={r.pda} className={`grow-r${picked?.pda === r.pda ? ' sel' : ''}`} onClick={() => setSel(r.pda)} onDoubleClick={() => (location.hash = `#/room/${r.pda}`)}>
-                <span className="num">{r.status === 'open' ? startLabel(r.startTs) : r.status === 'live' ? <span className="live">Live</span> : startLabel(r.startTs)}</span>
+              <button key={r.pda} id={`row-${r.pda}`} className={`grow-r${picked?.pda === r.pda ? ' sel' : ''}`} onClick={() => setSel(r.pda)} onDoubleClick={() => (location.hash = `#/room/${r.pda}`)}>
+                <span className="num">{r.status === 'open' && r.hostStart ? <span className="muted">Host starts</span> : r.status === 'open' ? startLabel(r.startTs) : r.status === 'live' ? <span className="live">Live</span> : startLabel(r.startTs)}</span>
                 <span className="g-name">{r.private && <Lock />}{r.title}{me && <span className="you">in</span>}</span>
                 <span className="muted">{gameName(r.mode)} · {r.rounds}×{len(r.roundSecs)}</span>
                 <span className="r num">{money(r.entry)}</span>
                 <span className="r num prize">{money(r.pot)}</span>
                 <span className="r num">{r.status === 'open' ? `${r.players.length}/${r.maxPlayers}` : `${alive}/${r.players.length}`}</span>
-                <span className={`st st-${r.status}`}>{r.status === 'open' ? `in ${clock(r.startTs - now)}` : r.status === 'live' ? `Round ${r.round + 1}/${r.rounds}` : STATE[r.status]}</span>
+                <span className={`st st-${r.status}`}>{r.status === 'open' && r.hostStart ? 'Waiting' : r.status === 'open' ? `in ${clock(r.startTs - now)}` : r.status === 'live' ? `Round ${r.round + 1}/${r.rounds}` : STATE[r.status]}</span>
               </button>
             );
           })}
@@ -123,7 +132,7 @@ function Peek({ r, wallet, now }: { r: Room; wallet: WalletState; now: number })
       <div className="peek-h">
         <div className="peek-game">{r.mode === 'trading' ? 'Perps trading · Phoenix' : 'Polymarket picks'}{r.private && <> · <Lock /> password</>}</div>
         <h2>{r.title}</h2>
-        <div className="peek-when">{r.status === 'open' ? <>Starts {startLabel(r.startTs)} · in <b className="num">{clock(r.startTs - now)}</b></> : STATE[r.status]}</div>
+        <div className="peek-when">{r.status === 'open' && r.hostStart ? 'Starts when the host starts it' : r.status === 'open' ? <>Starts {startLabel(r.startTs)} · in <b className="num">{clock(r.startTs - now)}</b></> : STATE[r.status]}</div>
       </div>
       <dl className="facts">
         <div><dt>Buy-in</dt><dd className="num">{money(r.entry)}</dd></div>
@@ -161,7 +170,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
   useEffect(() => { if (!lengths.includes(f.roundMins)) setF((x) => ({ ...x, roundMins: lengths[0] })); }, [f.mode]); // eslint-disable-line
   const num = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setF({ ...f, [k]: Number(e.target.value) });
   const pool = f.entry * f.maxPlayers;
-  const STARTS = [[5, 'In 5 minutes'], [15, 'In 15 minutes'], [30, 'In 30 minutes'], [60, 'In 1 hour'], [180, 'In 3 hours'], [720, 'In 12 hours'], [1440, 'Tomorrow, same time']] as const;
+  const STARTS = [[0, 'When I press Start'], [5, 'In 5 minutes'], [15, 'In 15 minutes'], [30, 'In 30 minutes'], [60, 'In 1 hour'], [180, 'In 3 hours'], [720, 'In 12 hours'], [1440, 'Tomorrow, same time']] as const;
   // checked here first, so the button only sends what the server will accept
   const problem = !(f.entry >= 1 && f.entry <= 1000) ? 'Buy-in is $1 to $1,000.'
     : !(f.maxPlayers >= 2 && f.maxPlayers <= 64) ? 'A room has 2 to 64 seats.'

@@ -62,6 +62,22 @@ pub mod arena {
         Ok(())
     }
 
+    /// The host starts the room now instead of waiting for its scheduled time. Needs at least two players;
+    /// the rounds keep their length and the time to post a result moves with them.
+    pub fn start_now(ctx: Context<StartNow>) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        let r = &mut ctx.accounts.room;
+        require!(!r.cancelled, ArenaError::Cancelled);
+        require!(!r.settled && now < r.start_ts, ArenaError::AlreadyStarted);
+        require!(r.players >= 2, ArenaError::NotEnoughPlayers);
+        let length = r.end_ts - r.start_ts;
+        let grace = r.settle_deadline - r.end_ts;
+        r.start_ts = now;
+        r.end_ts = now.checked_add(length).ok_or(ArenaError::BadTimes)?;
+        r.settle_deadline = r.end_ts.checked_add(grace).ok_or(ArenaError::BadTimes)?;
+        Ok(())
+    }
+
     /// Pay the entry fee. Private rooms need the resolver's signature on the same transaction.
     pub fn join(ctx: Context<Join>) -> Result<()> {
         let now = Clock::get()?.unix_timestamp;
@@ -258,6 +274,13 @@ pub struct CreateRoom<'info> {
     pub vault: Account<'info, TokenAccount>,
     pub token_program: Program<'info, Token>,
     pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct StartNow<'info> {
+    pub creator: Signer<'info>,
+    #[account(mut, has_one = creator)]
+    pub room: Account<'info, Room>,
 }
 
 #[derive(Accounts)]

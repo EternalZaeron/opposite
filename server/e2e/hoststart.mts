@@ -1,0 +1,20 @@
+// a room that waits for its host: two players, a stranger can't start it, the host can, and it goes live
+import { generateKeyPairSigner, getTransactionDecoder, getBase64Encoder, getBase64EncodedWireTransaction, partiallySignTransaction } from '@solana/kit';
+const B = process.env.ARENA_URL ?? 'http://localhost:8790/api/arena';
+const req = async (p: string, b?: any) => { const r = await fetch(B + p, b ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) } : {}); const j = await r.json(); if (!r.ok) throw new Error(p + ': ' + j.error); return j; };
+const sign = async (tx: string, s: any) => getBase64EncodedWireTransaction(await partiallySignTransaction([s.keyPair], getTransactionDecoder().decode(getBase64Encoder().encode(tx)) as any));
+const run = async (p: string, b: any, s: any) => { const { tx, room } = await req(p, b); await req('/send', { tx: await sign(tx, s), room: room ?? b.room }); return room; };
+const wait = (ms: number) => new Promise((s) => setTimeout(s, ms));
+const [A, Bw] = await Promise.all([generateKeyPairSigner(), generateKeyPairSigner()]);
+await req('/faucet', { wallet: A.address }); await wait(61_000); await req('/faucet', { wallet: Bw.address });
+const room = await run('/create', { title: 'e2e host start', mode: 'trading', entry: 5, maxPlayers: 4, roundMins: 15, rounds: 1, startInMins: 0, payout: 'winner', wallet: A.address }, A);
+await run('/join', { wallet: A.address, room }, A);
+let v = await req('/rooms/' + room);
+console.log('created', v.status, 'hostStart', v.hostStart, 'starts in', v.startTs - Math.floor(Date.now() / 1000), 's');
+await req('/start', { wallet: A.address, room }).then(() => console.log('BAD: started with one player'), (e) => console.log('one player ->', e.message));
+await run('/join', { wallet: Bw.address, room }, Bw);
+await req('/start', { wallet: Bw.address, room }).then(() => console.log('BAD: stranger started'), (e) => console.log('not host ->', e.message));
+await run('/start', { wallet: A.address, room }, A);
+await wait(3000);
+v = await req('/rooms/' + room);
+console.log('after start', v.status, 'round', v.round + 1, 'ends in', v.roundEnd - Math.floor(Date.now() / 1000), 's', 'players', v.players.length);
