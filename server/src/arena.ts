@@ -634,6 +634,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
     }
     // ---- real perps: orders are built here, signed in the player's wallet, and sent by us, so we know which trades are Opposite's ----
     if (p === '/api/arena/sponsor') {
+      if (process.env.SPONSOR !== '1') return ok({ enabled: false });
       const { sponsorKey } = await import('./sponsor.ts');
       const bal = await sponsorBalance().catch(() => 0);
       return ok({ address: (await sponsorKey()).address, sol: bal / 1e9, accountsLeft: Math.floor(bal / 8_400_000) });
@@ -782,6 +783,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
 
     // a free Phoenix account at sign-up: Opposite pays the rent, the player signs nothing
     if (p === '/api/arena/real/register-free') {
+      if (process.env.SPONSOR !== '1') return bad('Free Phoenix accounts are off.', 404);
       const sess = db.prepare('SELECT wallet, expires_ms FROM chat_sessions WHERE token = ?').get(String(req.headers['x-arena-token'] ?? '')) as { wallet: string; expires_ms: number } | undefined;
       if (!sess || sess.expires_ms < Date.now()) return bad('Sign in first.', 401);
       const w = sess.wallet;

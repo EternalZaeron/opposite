@@ -109,6 +109,8 @@ export async function signIn(wallet: WalletState): Promise<string> {
   saveToken(wallet.pubkey, token);
   return token;
 }
+/** free Phoenix accounts paid by Opposite's sponsor wallet: off for the devnet demo */
+export const FREE_PHOENIX = false;
 /** open the player's Phoenix account with Opposite paying the rent; signs in first if needed */
 export async function freePhoenix(wallet: WalletState): Promise<{ registered: boolean; already?: boolean }> {
   if (!wallet.pubkey) throw new Error('Connect a wallet first.');

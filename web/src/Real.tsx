@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Buffer } from 'buffer';
 import { ComputeBudgetProgram, PublicKey, TransactionInstruction, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import type { WalletState } from './wallet';
-import { freePhoenix, money, post, usePoll, type Room } from './lib';
+import { FREE_PHOENIX, freePhoenix, money, post, usePoll, type Room } from './lib';
 
 interface ApiIx { programId: string; keys: { pubkey: string; isSigner: boolean; isWritable: boolean }[]; data: number[] }
 interface Built { instructions: ApiIx[]; blockhash: string; lastValidBlockHeight: number }
@@ -80,10 +80,10 @@ export function RealDesk({ room, wallet }: { room: Room; wallet: WalletState }) 
       </div>
       {!a.registered ? (
         <div className="paper-ticket">
-          <p className="pnote" style={{ gridColumn: '1 / -1' }}>This wallet has no Phoenix account yet. Opposite opens it for you and pays its Solana rent: free, and nothing to sign but the sign-in message.</p>
+          <p className="pnote" style={{ gridColumn: '1 / -1' }}>{FREE_PHOENIX ? 'This wallet has no Phoenix account yet. Opposite opens it for you and pays its Solana rent: free, and nothing to sign but the sign-in message.' : 'This wallet has no Phoenix account yet. Opening one is a single signature and about 0.0084 SOL of Solana rent from this wallet.'}</p>
           <div className="paper-go">
-            <button className="btn gold" disabled={!!busy} onClick={registerFree}>{busy === 'free' ? 'Opening your account…' : 'Open my Phoenix account, free'}</button>
-            {selfPay && <button className="btn" disabled={!!busy} onClick={register}>{busy === 'register' ? 'Confirm in your wallet…' : 'Pay it myself, ~0.0084 SOL'}</button>}
+            {FREE_PHOENIX && <button className="btn gold" disabled={!!busy} onClick={registerFree}>{busy === 'free' ? 'Opening your account…' : 'Open my Phoenix account, free'}</button>}
+            {(selfPay || !FREE_PHOENIX) && <button className={FREE_PHOENIX ? 'btn' : 'btn gold'} disabled={!!busy} onClick={register}>{busy === 'register' ? 'Confirm in your wallet…' : FREE_PHOENIX ? 'Pay it myself, ~0.0084 SOL' : 'Open my Phoenix account'}</button>}
           </div>
           {msg && <p className={`pnote${msg.bad ? ' bad' : ''}`}>{msg.t}</p>}
         </div>

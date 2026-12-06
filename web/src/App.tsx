@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useWallet, WALLETS, type WalletState } from './wallet';
-import { freePhoenix, money, post, readToken, short, signIn, usePoll } from './lib';
+import { FREE_PHOENIX, freePhoenix, money, post, readToken, short, signIn, usePoll } from './lib';
 import { Lobby } from './Lobby';
 import { RoomPage } from './Room';
 
@@ -40,7 +40,7 @@ function Welcome({ wallet }: { wallet: WalletState }) {
   const [step, setStep] = useState<'ask' | 'sign' | 'phoenix' | 'done'>('ask');
   const [note, setNote] = useState<string | null>(null);
   useEffect(() => { setOpen(!!w && !readToken(w) && !seen(w)); setStep('ask'); setNote(null); }, [w]);
-  if (!open || !w) return null;
+  if (!FREE_PHOENIX || !open || !w) return null;
   const close = () => { try { localStorage.setItem('arena.welcome.' + w, '1'); } catch { /* private mode */ } setOpen(false); };
   const go = async () => {
     setNote(null);
