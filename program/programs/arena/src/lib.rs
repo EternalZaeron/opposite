@@ -110,6 +110,8 @@ pub mod arena {
     pub fn leave(ctx: Context<Leave>) -> Result<()> {
         let now = Clock::get()?.unix_timestamp;
         require!(now < ctx.accounts.room.start_ts || ctx.accounts.room.cancelled, ArenaError::AlreadyStarted);
+        // an entry already refunded (cancelled room) can't be paid out a second time by leaving
+        require!(!ctx.accounts.entry.claimed, ArenaError::AlreadyClaimed);
         let fee = ctx.accounts.room.entry_fee;
         pay(&ctx.accounts.room, &ctx.accounts.vault, &ctx.accounts.player_token, &ctx.accounts.token_program, fee)?;
         ctx.accounts.room.players -= 1;

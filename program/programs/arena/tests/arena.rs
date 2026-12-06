@@ -290,3 +290,26 @@ fn the_host_starts_the_room_early() {
     t.payout(false, room, &a, aa).unwrap();
     assert_eq!(t.balance(&aa), 20 * 1_000_000 + FEE);
 }
+
+#[test]
+fn a_cancelled_room_refunds_each_entry_once() {
+    let mut t = T::new();
+    let creator = Keypair::new();
+    let room = t.create(&creator, 30, false, 3600, 3600).unwrap();
+    let (a, aa) = t.player(20 * 1_000_000);
+    let (b, ba) = t.player(20 * 1_000_000);
+    t.join(room, &a, aa, false).unwrap();
+    t.join(room, &b, ba, false).unwrap();
+    let r = t.resolver.insecure_clone();
+    let ix = Instruction::new_with_bytes(arena::id(), &arena::instruction::Cancel {}.data(), arena::accounts::Cancel { resolver: r.pubkey(), room }.to_account_metas(None));
+    t.send(vec![ix], &[&r]).unwrap();
+    t.payout(true, room, &a, aa).unwrap();
+    assert_eq!(t.balance(&aa), 20 * 1_000_000);
+    // leaving after the refund must not pay the entry again
+    let leave = Instruction::new_with_bytes(arena::id(), &arena::instruction::Leave {}.data(),
+        arena::accounts::Leave { player: a.pubkey(), payer: t.sponsor.pubkey(), room, vault: T::vault_pda(&room), player_token: aa, entry: T::entry_pda(&room, &a.pubkey()), token_program: spl_token::ID }.to_account_metas(None));
+    t.warp(t.now() + 1);
+    assert!(t.send(vec![leave], &[&a]).is_err(), "refunded twice");
+    assert_eq!(t.balance(&aa), 20 * 1_000_000);
+    assert_eq!(t.balance(&T::vault_pda(&room)), FEE);
+}

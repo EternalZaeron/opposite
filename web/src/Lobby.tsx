@@ -176,6 +176,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
     : !(f.maxPlayers >= 2 && f.maxPlayers <= 64) ? 'A room has 2 to 64 seats.'
     : !(f.rounds >= 1 && f.rounds <= 10) ? 'A room has 1 to 10 rounds.'
     : f.password && f.password.length < 4 ? 'A password needs at least 4 characters.'
+    : f.payout === 'even' && f.maxPlayers > 14 ? 'An even split pays at most 14 players: pick a payout table for bigger rooms.'
     : null;
   return (
     <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
@@ -186,14 +187,14 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
           <div className="fl span2"><span>Game</span>
             <div className="seg">
               <button className={f.mode === 'trading' ? 'on' : ''} onClick={() => setF({ ...f, mode: 'trading' })}>Perps trading</button>
-              <button className={f.mode === 'picks' ? 'on' : ''} onClick={() => setF({ ...f, mode: 'picks' })}>Polymarket picks</button>
+              <button className={f.mode === 'picks' ? 'on' : ''} onClick={() => setF({ ...f, mode: 'picks', startInMins: f.startInMins === 0 ? 15 : f.startInMins })}>Polymarket picks</button>
             </div>
           </div>
           <label className="fl"><span>Buy-in, $</span><input className="num" type="number" min={1} max={1000} value={f.entry} onChange={num('entry')} /></label>
           <label className="fl"><span>Seats</span><input className="num" type="number" min={2} max={64} value={f.maxPlayers} onChange={num('maxPlayers')} /></label>
           <label className="fl"><span>Rounds</span><input className="num" type="number" min={1} max={10} value={f.rounds} onChange={num('rounds')} /></label>
           <label className="fl"><span>Round length</span><select value={f.roundMins} onChange={num('roundMins')}>{lengths.map((m) => <option key={m} value={m}>{len(m * 60)}</option>)}</select></label>
-          <label className="fl"><span>Starts</span><select value={f.startInMins} onChange={num('startInMins')}>{STARTS.map(([m, t]) => <option key={m} value={m}>{t}</option>)}</select></label>
+          <label className="fl"><span>Starts</span><select value={f.startInMins} onChange={num('startInMins')}>{STARTS.filter(([m]) => m !== 0 || f.mode === 'trading').map(([m, t]) => <option key={m} value={m}>{t}</option>)}</select></label>
           <label className="fl"><span>Password</span><input type="password" autoComplete="new-password" placeholder="none: anyone with the link" value={f.password} onChange={(e) => setF({ ...f, password: e.target.value })} /></label>
           <div className="fl span2"><span>Payouts</span>
             <div className="payopts">

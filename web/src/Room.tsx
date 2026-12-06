@@ -194,11 +194,11 @@ function Structure({ r, now }: { r: Room; now: number }) {
 
 interface PickMarket { marketId: string; event: string; title: string; yes: string; no: string; closeTime: number; icon?: string; category: string }
 function Picker({ wallet, room, onPicked, now }: { wallet: WalletState; room: Room; onPicked: () => void; now: number }) {
-  const [d] = usePoll<{ round: number; roundStart: number; markets: PickMarket[] }>(`/api/arena/markets/${room.pda}`, 60_000);
+  const [d] = usePoll<{ round: number; roundStart: number; markets: PickMarket[] }>(`/api/arena/markets/${room.pda}`, 20_000);
   const [q, setQ] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  if (!d || d.roundStart - now <= 0) return null;
+  if (!d || d.roundStart - now <= 0 || d.round >= room.rounds) return null;
   const list = d.markets.filter((m) => !q || `${m.event} ${m.title}`.toLowerCase().includes(q.toLowerCase())).slice(0, 40);
   const pick = async (m: PickMarket, isYes: boolean) => {
     setBusy(true); setErr(null);
