@@ -3,6 +3,7 @@ import { Buffer } from 'buffer';
 import { createChart, LineStyle, type IChartApi, type ISeriesApi, type IPriceLine, type UTCTimestamp } from 'lightweight-charts';
 import { ComputeBudgetProgram, PublicKey, TransactionInstruction, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import type { WalletState } from './wallet';
+import { useLiveCandle, type LiveBar } from './phoenixLive';
 import { explorer, FREE_PHOENIX, freePhoenix, money, post, toB64, usePoll, type Room } from './lib';
 
 // ---------- shared shapes ----------
@@ -124,52 +125,50 @@ function useReal(room: Room, wallet: WalletState, on: boolean): Engine {
   };
 }
 
-// ---------- the chart ----------
+// ---------- the chart: the terminal's candles, with the live bar from Phoenix's socket ----------
 const TFS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
+type Tf = (typeof TFS)[number];
+const UP = '#3ecf8e', DOWN = '#ff6161';
 interface Candle { t: number; o: number; h: number; l: number; c: number; v: number }
 interface Line { price: number; color: string; title: string; dashed?: boolean }
-function Chart({ symbol, lines }: { symbol: string; lines: Line[] }) {
-  const [tf, setTf] = useState<(typeof TFS)[number]>('15m');
-  const [d, , err] = usePoll<{ symbol: string; tf: string; candles: Candle[] }>(`/api/arena/candles?symbol=${symbol}&tf=${tf}`, 5000);
+function Chart({ symbol, tf, setTf, live, lines }: { symbol: string; tf: Tf; setTf: (t: Tf) => void; live: LiveBar | null; lines: Line[] }) {
+  const [d, , err] = usePoll<{ symbol: string; tf: string; candles: Candle[] }>(`/api/arena/candles?symbol=${symbol}&tf=${tf}`, 15_000);
   const el = useRef<HTMLDivElement>(null);
   const chart = useRef<IChartApi | null>(null);
   const cs = useRef<ISeriesApi<'Candlestick'> | null>(null);
-  const vs = useRef<ISeriesApi<'Histogram'> | null>(null);
   const drawn = useRef<IPriceLine[]>([]);
   const fitted = useRef('');
+  const lastT = useRef(0);
   useEffect(() => {
     if (!el.current) return;
     const c = createChart(el.current, {
-      layout: { background: { color: 'transparent' }, textColor: '#7d858e', fontFamily: 'GeistMono, monospace', fontSize: 11 },
-      grid: { vertLines: { color: 'rgba(255,255,255,.035)' }, horzLines: { color: 'rgba(255,255,255,.035)' } },
-      rightPriceScale: { borderVisible: false, scaleMargins: { top: 0.08, bottom: 0.2 } },
-      timeScale: { borderVisible: false, timeVisible: true, secondsVisible: false, rightOffset: 4 },
-      crosshair: { horzLine: { color: '#4a5058', labelBackgroundColor: '#262b31' }, vertLine: { color: '#4a5058', labelBackgroundColor: '#262b31' } },
+      layout: { background: { color: 'transparent' }, textColor: '#a3aab2', fontFamily: 'GeistMono, monospace', fontSize: 11 },
+      grid: { vertLines: { color: 'rgba(255,255,255,.05)' }, horzLines: { color: 'rgba(255,255,255,.05)' } },
+      rightPriceScale: { borderVisible: false, scaleMargins: { top: 0.1, bottom: 0.1 } },
+      timeScale: { borderVisible: false, timeVisible: true, secondsVisible: false, rightOffset: 10 },
+      crosshair: { horzLine: { color: '#55555a' }, vertLine: { color: '#55555a' } },
       autoSize: true,
     });
-    cs.current = c.addCandlestickSeries({ upColor: '#3fc59a', downColor: '#f0616d', borderVisible: false, wickUpColor: '#3fc59a', wickDownColor: '#f0616d', priceLineColor: '#a3aab2' });
-    vs.current = c.addHistogramSeries({ priceScaleId: 'v', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false });
-    c.priceScale('v').applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
+    cs.current = c.addCandlestickSeries({ upColor: UP, downColor: DOWN, wickUpColor: UP, wickDownColor: DOWN, borderVisible: false, priceLineVisible: true });
     chart.current = c;
-    // the chart is sized after the first data arrives: refit whenever its box changes, until the player scrolls it
-    let touched = false;
-    const stop = () => { touched = true; };
-    el.current.addEventListener('wheel', stop, { passive: true });
-    el.current.addEventListener('mousedown', stop);
-    el.current.addEventListener('touchstart', stop, { passive: true });
-    const ro = new ResizeObserver(() => { if (!touched) c.timeScale().fitContent(); });
-    ro.observe(el.current);
-    return () => { ro.disconnect(); c.remove(); chart.current = null; cs.current = null; vs.current = null; drawn.current = []; };
+    return () => { c.remove(); chart.current = null; cs.current = null; drawn.current = []; fitted.current = ''; };
   }, []);
   useEffect(() => {
-    if (!d || d.symbol !== symbol || d.tf !== tf || !cs.current || !vs.current) return;
-    const last = d.candles[d.candles.length - 1]?.c ?? 1;
-    const decimals = Math.min(8, Math.max(1, 3 - Math.floor(Math.log10(Math.max(1e-9, last)))));
-    cs.current.applyOptions({ priceFormat: { type: 'price', precision: decimals, minMove: 10 ** -decimals } });
-    cs.current.setData(d.candles.map((k) => ({ time: k.t as UTCTimestamp, open: k.o, high: k.h, low: k.l, close: k.c })));
-    vs.current.setData(d.candles.map((k) => ({ time: k.t as UTCTimestamp, value: k.v, color: k.c >= k.o ? 'rgba(63,197,154,.22)' : 'rgba(240,97,109,.22)' })));
-    if (fitted.current !== symbol + tf) { chart.current?.timeScale().fitContent(); fitted.current = symbol + tf; }
+    const s = cs.current;
+    if (!d || d.symbol !== symbol || d.tf !== tf || !s || !d.candles.length) return;
+    const last = d.candles[d.candles.length - 1].c;
+    const precision = last >= 1000 ? 0 : last >= 10 ? 2 : last >= 1 ? 3 : 4;
+    s.applyOptions({ priceFormat: { type: 'price', precision, minMove: 1 / 10 ** precision } });
+    s.setData(d.candles.map((k) => ({ time: k.t as UTCTimestamp, open: k.o, high: k.h, low: k.l, close: k.c })));
+    lastT.current = d.candles[d.candles.length - 1].t;
+    // the last 120 candles, with room on the right: a new market or timeframe is a new chart
+    if (fitted.current !== symbol + tf) { chart.current?.timeScale().setVisibleLogicalRange({ from: d.candles.length - 120, to: d.candles.length + 12 }); fitted.current = symbol + tf; }
   }, [d, symbol, tf]);
+  useEffect(() => {
+    const s = cs.current;
+    if (!s || !live || !lastT.current || live.t < lastT.current) return;
+    try { s.update({ time: live.t as UTCTimestamp, open: live.o, high: live.h, low: live.l, close: live.c }); lastT.current = live.t; } catch { /* older than the last bar */ }
+  }, [live]);
   const key = lines.map((l) => `${l.title}${l.price}`).join('|');
   useEffect(() => {
     const s = cs.current;
@@ -179,7 +178,7 @@ function Chart({ symbol, lines }: { symbol: string; lines: Line[] }) {
   }, [key]);
   return (
     <div className="dk-chart">
-      <div className="dk-tfs">{TFS.map((x) => <button key={x} className={tf === x ? 'on' : ''} onClick={() => { setTf(x); }}>{x}</button>)}{err && !d && <span className="faint">{err}</span>}</div>
+      <div className="dk-tfs">{TFS.map((x) => <button key={x} className={tf === x ? 'on' : ''} onClick={() => setTf(x)}>{x}</button>)}{err && !d && <span className="faint">{err}</span>}</div>
       <div className="dk-canvas" ref={el} />
     </div>
   );
@@ -264,6 +263,8 @@ export function Desk({ room, wallet }: { room: Room; wallet: WalletState }) {
   const [slText, setSlText] = useState('');
   const [lev, setLev] = useState(5);
   const [tab, setTab] = useState<'pos' | 'orders' | 'fills'>('pos');
+  const [tf, setTf] = useState<Tf>('15m');
+  const bar = useLiveCandle(m?.symbol ?? symbol, tf);
   const [editing, setEditing] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ t: string; bad?: boolean } | null>(null);
@@ -277,7 +278,8 @@ export function Desk({ room, wallet }: { room: Room; wallet: WalletState }) {
   const ref = limit ?? m.mark;
   const margin = usd / lev;
   const power = e.free * lev;
-  const ch = (m.mark / m.prev - 1) * 100;
+  const mark = bar?.c ?? m.mark;
+  const ch = (mark / m.prev - 1) * 100;
   const long = side === 'buy';
   const tp = withTpSl ? numOrNull(tpText) : null;
   const sl = withTpSl ? numOrNull(slText) : null;
@@ -296,7 +298,7 @@ export function Desk({ room, wallet }: { room: Room; wallet: WalletState }) {
   };
   const held = e.positions.find((p) => p.symbol === m.symbol);
   const lines: Line[] = [
-    ...(held ? [{ price: held.entry, color: held.size > 0 ? '#3fc59a' : '#f0616d', title: held.size > 0 ? 'Long' : 'Short' }] : []),
+    ...(held ? [{ price: held.entry, color: held.size > 0 ? UP : DOWN, title: held.size > 0 ? 'Long' : 'Short' }] : []),
     ...(held?.liq ? [{ price: held.liq, color: '#e0a63a', title: 'Liq.', dashed: true }] : []),
     ...(held?.tp ? [{ price: held.tp, color: '#a3aab2', title: 'TP', dashed: true }] : []),
     ...(held?.sl ? [{ price: held.sl, color: '#a3aab2', title: 'Stop', dashed: true }] : []),
@@ -308,7 +310,7 @@ export function Desk({ room, wallet }: { room: Room; wallet: WalletState }) {
     <div className="desk">
       <div className="dk-bar">
         <Picker list={list} value={m} onPick={setSymbol} />
-        <div className="dk-stat big"><b className="num">{price(m.mark)}</b></div>
+        <div className="dk-stat big"><b className={`num ${bar ? (bar.c >= bar.o ? 'up' : 'down') : ''}`}>{price(mark)}</b></div>
         <div className="dk-stat"><span>24h</span><b className={`num ${ch >= 0 ? 'up' : 'down'}`}>{pct(ch)}</b></div>
         <div className="dk-stat hide-n"><span>24h volume</span><b className="num">{compact(m.vol)}</b></div>
         <div className="dk-stat hide-n"><span>Max leverage</span><b className="num">{m.maxLev}×</b></div>
@@ -316,7 +318,7 @@ export function Desk({ room, wallet }: { room: Room; wallet: WalletState }) {
         <span className="dk-mode">{paper ? 'Demo · devnet · Phoenix prices' : 'Real USDC · Phoenix mainnet'}</span>
       </div>
 
-      <Chart symbol={m.symbol} lines={lines} />
+      <Chart symbol={m.symbol} tf={tf} setTf={setTf} live={bar} lines={lines} />
 
       <div className="dk-ticket">
         {e.account.length > 0 && <div className="dk-acct">{e.account.map((a) => <div key={a.k}><span>{a.k}</span><b className={`num ${a.tone ?? ''}`}>{a.v}</b></div>)}</div>}
