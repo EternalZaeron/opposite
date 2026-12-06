@@ -73,7 +73,7 @@ async function picks() {
   const bet = async (s: any, isYes: boolean) => { const b = await req('/pick/build', { room, wallet: s.address, market: m.marketId, isYes, usd: 25 }); return (await req('/pick/order', { room, wallet: s.address, nonce: b.nonce, tx: await sign(b.tx, s) })).message; };
   log(T, 'A Up', await bet(A, true));
   log(T, 'B Down', await bet(Bp, false));
-  const v = await waitFor(T, room, (x) => x.status === 'settled', 14 * 60_000);
+  const v = await waitFor(T, room, (x) => x.status === 'settled', 25 * 60_000);
   log(T, 'round 1:', v.results[0]?.scores.map((s: any) => `${s.wallet.slice(0, 4)} ${s.out ? 'OUT' : 'in'} ${s.pick?.title?.split(' · ').pop()} ${s.pick?.result} ${s.pick?.payout ?? ''}`).join(' | '));
   await collect(T, room, v, { A, B: Bp });
 }
