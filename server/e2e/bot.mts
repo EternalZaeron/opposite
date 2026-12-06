@@ -1,0 +1,14 @@
+import { generateKeyPairSigner, getTransactionDecoder, getBase64Encoder, getBase64EncodedWireTransaction, partiallySignTransaction } from '@solana/kit';
+const B = process.env.ARENA_URL ?? 'http://localhost:8790/api/arena';
+const req = async (p: string, b?: any) => { const r = await fetch(B + p, b ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) } : {}); const j = await r.json(); if (!r.ok) throw new Error(p + ': ' + j.error); return j; };
+const sign = async (tx: string, s: any) => getBase64EncodedWireTransaction(await partiallySignTransaction([s.keyPair], getTransactionDecoder().decode(getBase64Encoder().encode(tx)) as any));
+const run = async (p: string, b: any, s: any) => { const { tx, room } = await req(p, b); await req('/send', { tx: await sign(tx, s), room: room ?? b.room }); return room; };
+const A = await generateKeyPairSigner();
+await req('/faucet', { wallet: A.address });
+const room = await run('/create', { title: 'Bot check', mode: 'trading', paper: true, entry: 1, maxPlayers: 2, roundMins: 15, rounds: 1, startInMins: 0, payout: 'winner', wallet: A.address }, A);
+await run('/join', { wallet: A.address, room }, A);
+await req('/bot', { room, wallet: (await generateKeyPairSigner()).address }).then(() => console.log('BAD stranger'), (e) => console.log('stranger ->', e.message));
+const b = await req('/bot', { room, wallet: A.address }); console.log('bot joined', b.wallet.slice(0, 6));
+const v = await req('/rooms/' + room); console.log('players', v.players.map((p: any) => `${p.wallet.slice(0, 4)}${p.bot ? '(test)' : ''}`).join(' '), 'pot', v.pot);
+await req('/bot', { room, wallet: A.address }).then(() => console.log('BAD full'), (e) => console.log('full ->', e.message));
+await run('/start', { wallet: A.address, room }, A); console.log('started', (await req('/rooms/' + room)).status);

@@ -196,6 +196,7 @@ try { db.exec('ALTER TABLE equity ADD COLUMN end_eq REAL'); } catch { /* already
 try { db.exec('ALTER TABLE rooms ADD COLUMN real_bets INTEGER NOT NULL DEFAULT 0'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE picks ADD COLUMN bet_sig TEXT'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE picks ADD COLUMN usd REAL'); } catch { /* already there */ }
+db.exec('CREATE TABLE IF NOT EXISTS bots (room TEXT NOT NULL, wallet TEXT NOT NULL, PRIMARY KEY (room, wallet))');
 db.exec('CREATE TABLE IF NOT EXISTS sponsored (wallet TEXT PRIMARY KEY, ip TEXT NOT NULL, at_ms INTEGER NOT NULL, sig TEXT)');
 db.exec('CREATE TABLE IF NOT EXISTS bet_builds (sig TEXT, order_key TEXT PRIMARY KEY, room TEXT NOT NULL, wallet TEXT NOT NULL, round INTEGER NOT NULL, market TEXT NOT NULL, is_yes INTEGER NOT NULL, usd REAL NOT NULL, title TEXT, at_ms INTEGER NOT NULL)');
 db.exec(`
@@ -574,7 +575,7 @@ async function roomView(row0: RoomRow, viewer?: string) {
   return {
     pda: row.pda, title: row.title, mode: row.mode === 0 ? 'trading' : 'picks', entry: row.entry, maxPlayers: row.max_players, private: !!row.private,
     startTs: row.start_ts, hostStart: !!row.host_start, paper: !!row.paper, realBets: !!row.real_bets, roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
-    players: entries.map((e) => ({ wallet: e.player, claimed: e.claimed, alive: alive.includes(e.player) })),
+    players: entries.map((e) => ({ wallet: e.player, claimed: e.claimed, alive: alive.includes(e.player), ...(db.prepare('SELECT 1 FROM bots WHERE room = ? AND wallet = ?').get(row.pda, e.player) ? { bot: true } : {}) })),
     pot: chain ? chain.entryFee * chain.players : 0, round: Math.min(k, row.rounds), roundStart: r0, roundEnd: r1,
     results: rounds, live, winners: chain?.winners ?? [], amounts: chain?.amounts ?? [], payout: chain?.payout ?? [], settleDeadline: chain?.settleDeadline ?? null,
     settleSig: row.settle_sig, resultsHash: row.results_hash, myPick: myPick ? { market: myPick.market, isYes: !!myPick.is_yes, title: myPick.title } : null,
@@ -950,6 +951,32 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       }
       const name = p === '/api/arena/claim' ? 'claim' : 'refund';
       return ok({ tx: await build([ix(ARENA_PROGRAM, [[player, AccountRole.READONLY_SIGNER], [roomA, AccountRole.READONLY], [vault, AccountRole.WRITABLE], [ata, AccountRole.WRITABLE], [entry, AccountRole.WRITABLE], [TOKEN, AccountRole.READONLY]], disc(name))]) });
+    }
+
+    // devnet demo: the host fills an empty seat with a test player (a fresh server key, paid in test dollars). It never trades or picks.
+    if (p === '/api/arena/bot') {
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
+      const row = isKey(b.room) ? roomRow(b.room) : undefined;
+      if (!row) return bad('No such room.', 404);
+      if (row.creator !== b.wallet) return bad('Only the host can add a test player.', 403);
+      const { room: chain } = await chainState(row.pda, 0);
+      if (!chain || chain.cancelled || chain.settled || now() >= chain.startTs) return bad('This room has already started.');
+      if (chain.players >= row.max_players) return bad('The room is full.');
+      if ((db.prepare('SELECT COUNT(*) n FROM bots WHERE room = ?').get(row.pda) as { n: number }).n >= 3) return bad('Three test players per room at most.');
+      const bot = await generateKeyPairSigner();
+      const r = await resolverKey(), mint = await arenaMint(), ata = await ataOf(bot.address);
+      await sendServer([
+        ix(ATA, [[r.address, AccountRole.WRITABLE_SIGNER], [ata, AccountRole.WRITABLE], [bot.address, AccountRole.READONLY], [mint, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY], [TOKEN, AccountRole.READONLY]], new Uint8Array([1])),
+        ix(TOKEN, [[mint, AccountRole.WRITABLE], [ata, AccountRole.WRITABLE], [r.address, AccountRole.READONLY_SIGNER]], u8s([7], u64(BigInt(Math.round(row.entry * 10 ** DECIMALS))))),
+      ]);
+      const roomA = address(row.pda), vault = await vaultPda(roomA), entry = await entryPda(roomA, bot.address);
+      const sig = await sendServer([ix(ARENA_PROGRAM, [
+        [r.address, AccountRole.WRITABLE_SIGNER], [bot.address, AccountRole.READONLY_SIGNER], [roomA, AccountRole.WRITABLE], [vault, AccountRole.WRITABLE], [ata, AccountRole.WRITABLE],
+        [entry, AccountRole.WRITABLE], [row.private ? r.address : ARENA_PROGRAM, row.private ? AccountRole.READONLY_SIGNER : AccountRole.READONLY], [TOKEN, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY],
+      ], disc('join'))], [bot]);
+      db.prepare('INSERT INTO bots (room, wallet) VALUES (?, ?)').run(row.pda, bot.address);
+      liveCache.clear();
+      return ok({ signature: sig, wallet: bot.address });
     }
 
     if (p === '/api/arena/start') {

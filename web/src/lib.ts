@@ -7,7 +7,7 @@ export type Status = 'open' | 'live' | 'ending' | 'settled' | 'cancelled' | 'voi
 export interface Room {
   pda: string; title: string; mode: 'trading' | 'picks'; entry: number; maxPlayers: number; private: boolean;
   startTs: number; hostStart: boolean; paper: boolean; realBets: boolean; roundSecs: number; rounds: number; endTs: number; creator: string; status: Status;
-  players: { wallet: string; claimed: boolean; alive: boolean }[]; pot: number; round: number; roundStart: number; roundEnd: number;
+  players: { wallet: string; claimed: boolean; alive: boolean; bot?: boolean }[]; pot: number; round: number; roundStart: number; roundEnd: number;
   results: { round: number; scores: Score[] }[]; live: Score[] | null; winners: string[]; amounts: number[]; payout: number[];
   settleDeadline: number | null; settleSig: string | null; resultsHash: string | null; myPick: { market: string; isYes: boolean; title: string } | null;
 }
