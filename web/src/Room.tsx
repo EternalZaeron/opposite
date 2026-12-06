@@ -17,16 +17,20 @@ export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) 
   return (
     <main className="room">
       <section className="room-main">
+        <div className="room-top">
         <a href="#/" className="back">Lobby</a>
         <div className="room-h">
           <div>
             <div className="peek-game">{r.mode === 'trading' ? 'Perps trading · Phoenix' : 'Polymarket picks'}{r.private && <> · <Lock /> password</>}</div>
             <h1>{r.title}</h1>
           </div>
-          <div className="tclock" aria-live="off">
-            <div className="tclock-k">{r.status === 'open' ? 'Starts in' : r.status === 'live' ? `Round ${r.round + 1} of ${r.rounds} ends in` : STATE[r.status]}</div>
-            <div className="tclock-v num">{clockFor ? clock(clockFor - now) : r.status === 'settled' ? 'Done' : '—'}</div>
-          </div>
+          {clockFor ? (
+            <div className="tclock" aria-live="off">
+              <div className="tclock-k">{r.status === 'open' ? 'Starts in' : `Round ${r.round + 1} of ${r.rounds} ends in`}</div>
+              <div className="tclock-v num">{clock(clockFor - now)}</div>
+            </div>
+          ) : <div className="tstate">{STATE[r.status]}</div>}
+        </div>
         </div>
 
         <dl className="facts wide">

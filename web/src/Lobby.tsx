@@ -36,9 +36,24 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
   useEffect(() => { if (picked && picked.pda !== sel) setSel(picked.pda); }, [picked?.pda]); // eslint-disable-line
 
   return (
+    <div className="lobby-wrap">
+    <section className="hero">
+      <div className="hero-in">
+        <h1>Last one standing<br />takes the pot.</h1>
+        <p>Everyone pays the same buy-in. Each round the weaker half is out: by the return on your own Phoenix perps, or by a wrong call on Polymarket. Whoever is left is paid by place.</p>
+        <div className="hero-act">
+          <button className="btn gold" onClick={() => setCreating(true)}>Create a room</button>
+          {counts.upcoming > 0 && <button className="btn ghost" onClick={() => { setShow('upcoming'); setTouched(true); }}>Find a seat</button>}
+        </div>
+        <div className="hero-stats">
+          <div><span>Registering</span><b>{counts.upcoming}</b></div>
+          <div><span>Running</span><b>{counts.running}</b></div>
+          <div><span>In prize pools</span><b>{money(rooms.filter((r) => r.status === 'open' || r.status === 'live').reduce((t, r) => t + r.pot, 0))}</b></div>
+        </div>
+      </div>
+    </section>
     <main className="lobby">
       <aside className="filters">
-        <button className="btn gold wide" onClick={() => setCreating(true)}>Create a room</button>
         <div className="fgroup">
           <div className="fgroup-t">Game</div>
           {(['all', 'trading', 'picks'] as Filter[]).map((g) => (
@@ -51,10 +66,6 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
             <button className={`fopt${mine ? ' on' : ''}`} onClick={() => setMine((x) => !x)}>Only rooms I'm in</button>
           </div>
         )}
-        <div className="fhelp">
-          <p><b>How a room works.</b> Everyone pays the same buy-in. Each round the weaker half is out: by the return on your own Phoenix perps, or by a wrong call on a Polymarket market. Whoever is left at the end is paid by place.</p>
-          <p>The buy-ins sit in the room’s program account on Solana. If no result is posted in time, every player takes their buy-in back.</p>
-        </div>
       </aside>
 
       <section className="board">
@@ -97,6 +108,7 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
 
       {creating && <CreateRoom wallet={wallet} onClose={() => setCreating(false)} onDone={(pda) => { setCreating(false); reload(); location.hash = `#/room/${pda}`; }} />}
     </main>
+    </div>
   );
 }
 

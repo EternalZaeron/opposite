@@ -21,10 +21,7 @@ export default function App() {
   return (
     <div className="app">
       <header className="bar">
-        <a href="#/" className="logo">Arena<span className="logo-net">devnet</span></a>
-        <nav className="bar-nav">
-          <a href="#/" className={!room ? 'on' : ''}>Lobby</a>
-        </nav>
+        <a href="#/" className="logo" aria-label="Opposite lobby"><img src="/logo.svg" alt="Opposite" /><span className="logo-net">devnet</span></a>
         <span className="grow" />
         <Cashier wallet={wallet} />
         <WalletButton wallet={wallet} />
