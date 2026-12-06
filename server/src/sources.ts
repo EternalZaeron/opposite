@@ -21,7 +21,7 @@ export async function phoenixFills(wallet: string): Promise<PhoenixFill[]> {
   return v;
 }
 
-export interface PmMarket { marketId: string; eventTitle: string; title: string; yesLabel: string; noLabel: string; closeTime: number; icon?: string; category: string; volume: number }
+export interface PmMarket { marketId: string; eventTitle: string; title: string; yesLabel: string; noLabel: string; closeTime: number; icon?: string; category: string; volume: number; /** Polymarket's price of the first outcome, 0..1 */ yesPrice: number | null }
 let markets = new Map<string, PmMarket>();
 
 async function refresh() {
@@ -36,9 +36,11 @@ async function refresh() {
       try { outs = JSON.parse(m.outcomes ?? '[]'); } catch { /* skip */ }
       if (outs.length !== 2 || !m.endDate || m.acceptingOrders === false) continue;
       const ev = m.events?.[0];
+      let px: number[] = [];
+      try { px = JSON.parse(m.outcomePrices ?? '[]').map(Number); } catch { /* none */ }
       next.set(`POLY-${m.id}`, {
         marketId: `POLY-${m.id}`, eventTitle: ev?.title ?? m.question, title: m.groupItemTitle || m.question, yesLabel: outs[0], noLabel: outs[1],
-        closeTime: Date.parse(m.endDate), icon: m.icon || m.image || undefined, category: ev?.category ?? m.category ?? '', volume: Number(m.volume24hr) || 0,
+        closeTime: Date.parse(m.endDate), icon: m.icon || m.image || undefined, category: ev?.category ?? m.category ?? '', volume: Number(m.volume24hr) || 0, yesPrice: px[0] > 0 && px[0] < 1 ? px[0] : null,
       });
     }
     if (rows.length < 500) break;
@@ -51,4 +53,15 @@ export function startSources() {
   loop();
 }
 export const pmMarket = (id: string) => markets.get(id);
+/** the live price of the first outcome (0..1) straight from Polymarket; null when it can't be read or the market is closed */
+export async function pmLivePrice(id: string): Promise<number | null> {
+  const n = /^POLY-(\d+)$/.exec(id)?.[1];
+  if (!n) return null;
+  const r = await fetch(`${GAMMA}/markets?id=${n}`, { signal: AbortSignal.timeout(8000) }).catch(() => null);
+  const g: any = r?.ok ? (await r.json().catch(() => null))?.[0] : null;
+  if (!g || g.closed || g.acceptingOrders === false) return null;
+  let px: number[] = [];
+  try { px = JSON.parse(g.outcomePrices ?? '[]').map(Number); } catch { /* none */ }
+  return px[0] > 0 && px[0] < 1 ? px[0] : null;
+}
 export const pmMarkets = () => [...markets.values()].sort((a, b) => b.volume - a.volume);

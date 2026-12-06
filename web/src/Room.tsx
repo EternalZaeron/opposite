@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { VersionedTransaction } from '@solana/web3.js';
 import type { WalletState } from './wallet';
-import { clock, explorer, len, money, payoutShares, place, post, short, signAndSend, signText, startLabel, toB64, usePoll, useNow, type Room, type Score } from './lib';
+import { clock, explorer, len, money, payoutShares, place, post, short, signAndSend, startLabel, toB64, usePoll, useNow, type Room, type Score } from './lib';
 import { Lock, STATE } from './Lobby';
 import { Chat } from './Chat';
 import { Desk } from './Desk';
@@ -153,7 +153,8 @@ function Cell({ s, mode }: { s: Score; mode: Room['mode'] }) {
   }
   if (!s.pick) return <span className="muted">{s.why ?? 'No pick'}</span>;
   const res = s.pick.result === 'won' ? 'right' : s.pick.result === 'lost' ? 'wrong' : s.pick.result === 'void' ? 'void' : 'waiting';
-  return <><span className="pickt" title={s.pick.title ?? ''}>{s.pick.title ?? s.pick.market}</span><small className={res === 'right' ? 'up' : res === 'wrong' ? 'down' : ''}> {res}</small></>;
+  const pk = s.pick;
+  return <><span className="pickt" title={pk.title ?? ''}>{pk.title ?? pk.market}</span><small className={res === 'right' ? 'up' : res === 'wrong' ? 'down' : ''}> {res}</small>{pk.usd && pk.price ? <small className="muted num"> · ${pk.usd} at {Math.round(pk.price * 100)}¢{pk.payout != null ? ` → $${pk.payout.toFixed(2)}` : ''}</small> : null}{pk.sig && <small> · <a href={explorer(pk.sig)} target="_blank" rel="noreferrer">tx</a></small>}</>;
 }
 
 function Payouts({ r }: { r: Room }) {
@@ -195,56 +196,57 @@ function Structure({ r, now }: { r: Room; now: number }) {
         </tbody>
       </table>
       <p className="pnote">{r.mode === 'trading'
-        ? 'Return = change in the wallet’s Phoenix PnL over the round (closed and open, less fees and funding), divided by the most the account held during the round, so money added mid-round can’t inflate it. If nobody traded, everyone stays.'
+        ? r.paper ? 'Return = change in equity over the round (virtual $10,000 each, open positions at Phoenix mark prices, less fees). No trade in the round means out, then the bottom half by return.' : 'Return = change in the wallet’s Phoenix PnL over the round (closed and open, less fees and funding), divided by the most the account held during the round, so money added mid-round can’t inflate it. If nobody traded, everyone stays.'
         : 'Picks lock when the round starts and stay hidden until then. A market resolved 50-50 counts as void: the pick stays. If everyone misses, everyone stays.'}</p>
     </div>
   );
 }
 
-interface PickMarket { marketId: string; event: string; title: string; yes: string; no: string; closeTime: number; icon?: string; category: string }
+interface PickMarket { marketId: string; event: string; title: string; yes: string; no: string; closeTime: number; icon?: string; category: string; yesPrice?: number | null }
 function Picker({ wallet, room, onPicked, now }: { wallet: WalletState; room: Room; onPicked: () => void; now: number }) {
   const [d] = usePoll<{ round: number; roundStart: number; markets: PickMarket[] }>(`/api/arena/markets/${room.pda}`, 20_000);
   const [q, setQ] = useState('');
   const [busy, setBusy] = useState(false);
-  const [stake, setStake] = useState(5);
+  const [stake, setStake] = useState(room.realBets ? 5 : 25);
+  const [note, setNote] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   if (!d || d.roundStart - now <= 0 || d.round >= room.rounds) return null;
   const list = d.markets.filter((m) => !q || `${m.event} ${m.title}`.toLowerCase().includes(q.toLowerCase())).slice(0, 40);
   const pick = async (m: PickMarket, isYes: boolean) => {
-    setBusy(true); setErr(null);
-    if (room.realBets) {
-      try {
-        const p = wallet.provider() as any;
-        if (!p?.signTransaction) throw new Error('This wallet cannot sign transactions. Use Phantom, Solflare or Backpack.');
-        const o = await post<{ transaction: string; order: string; price: number | null }>('/api/arena/bet/order', { room: room.pda, wallet: wallet.pubkey, market: m.marketId, isYes, usd: stake });
-        const tx = VersionedTransaction.deserialize(Uint8Array.from(atob(o.transaction), (c) => c.charCodeAt(0)));
-        const signed = (await p.signTransaction(tx)) as VersionedTransaction;
-        await post('/api/arena/bet/send', { room: room.pda, wallet: wallet.pubkey, order: o.order, tx: toB64(signed.serialize()) });
-        onPicked();
-      } catch (e) { const msg = (e as Error).message; setErr(/reject|cancel|denied/i.test(msg) ? 'You cancelled it in your wallet.' : msg); }
-      setBusy(false);
-      return;
-    }
+    setBusy(true); setErr(null); setNote(null);
     try {
-      const signature = await signText(wallet, `Arena pick\nroom: ${room.pda}\nround: ${d.round + 1}\nmarket: ${m.marketId}\nside: ${isYes ? 'YES' : 'NO'}`);
-      await post('/api/arena/pick', { room: room.pda, wallet: wallet.pubkey, market: m.marketId, isYes, signature });
+      const p = wallet.provider() as any;
+      if (!p?.signTransaction) throw new Error('This wallet cannot sign transactions. Use Phantom, Solflare or Backpack.');
+      if (room.realBets) {
+        const o = await post<{ transaction: string; order: string; price: number | null }>('/api/arena/bet/order', { room: room.pda, wallet: wallet.pubkey, market: m.marketId, isYes, usd: stake });
+        const signed = (await p.signTransaction(VersionedTransaction.deserialize(Uint8Array.from(atob(o.transaction), (c) => c.charCodeAt(0))))) as VersionedTransaction;
+        await post('/api/arena/bet/send', { room: room.pda, wallet: wallet.pubkey, order: o.order, tx: toB64(signed.serialize()) });
+      } else {
+        // demo: a devnet transaction the player signs; Opposite pays the fee, the stake is virtual
+        const o = await post<{ tx: string; nonce: string }>('/api/arena/pick/build', { room: room.pda, wallet: wallet.pubkey, market: m.marketId, isYes, usd: stake });
+        const signed = (await p.signTransaction(VersionedTransaction.deserialize(Uint8Array.from(atob(o.tx), (c) => c.charCodeAt(0))))) as VersionedTransaction;
+        const r = await post<{ message: string; signature: string }>('/api/arena/pick/order', { room: room.pda, wallet: wallet.pubkey, nonce: o.nonce, tx: toB64(signed.serialize()) });
+        setNote(r.message);
+      }
       onPicked();
-    } catch (e) { setErr((e as Error).message); }
+    } catch (e) { const msg = (e as Error).message; setErr(/reject|cancel|denied/i.test(msg) ? 'You cancelled it in your wallet.' : msg); }
     setBusy(false);
   };
+  const cents = (x: number) => `${Math.round(x * 100)}¢`;
   return (
     <div className="panel picker">
       <div className="panel-h"><b>Your pick for round {d.round + 1}</b><span className="muted">locks in <span className="num">{clock(d.roundStart - now)}</span></span><span className="grow" /><input placeholder="Search markets" value={q} onChange={(e) => setQ(e.target.value)} /></div>
-      {room.realBets && <div className="paper-sizes bet-stake"><span className="muted">Stake, USDC via Jupiter</span>{[5, 10, 25, 50].map((v) => <button key={v} className={`chip${stake === v ? ' on' : ''}`} onClick={() => setStake(v)}>${v}</button>)}</div>}
-      {room.myPick && <p className="pnote">{room.realBets ? 'Your bet' : 'Picked'}: <b>{room.myPick.title}</b>. {room.realBets ? 'A new bet before the round starts replaces it as your pick; the old one stays yours on Jupiter.' : 'You can change it until the round starts.'}</p>}
+      {<div className="paper-sizes bet-stake"><span className="muted">{room.realBets ? 'Stake, USDC via Jupiter' : 'Demo stake, virtual dollars on devnet'}</span>{(room.realBets ? [5, 10, 25, 50] : [10, 25, 50, 100]).map((v) => <button key={v} className={`chip${stake === v ? ' on' : ''}`} onClick={() => setStake(v)}>${v}</button>)}</div>}
+      {room.myPick && <p className="pnote">Your bet: <b>{room.myPick.title}</b>{room.myPick.usd && room.myPick.price ? <> · <span className="num">${room.myPick.usd} at {cents(room.myPick.price)}, pays ${(room.myPick.usd / room.myPick.price).toFixed(2)} if right</span></> : null}{room.myPick.sig && <> · <a href={explorer(room.myPick.sig)} target="_blank" rel="noreferrer">devnet transaction</a></>}. {room.realBets ? 'A new bet before the round starts replaces it as your pick; the old one stays yours on Jupiter.' : 'A new bet before the round starts replaces it.'}</p>}
+      {note && !err && <p className="pnote">{note}</p>}
       {err && <p className="ferr">{err}</p>}
       {d.markets.length === 0 ? <p className="pnote">{room.realBets ? 'No Polymarket market on Jupiter ends inside this round.' : 'No Polymarket market ends inside this round.'}</p> : (
         <div className="mkts">
           {list.map((m) => (
             <div key={m.marketId} className="mkt">
               <div className="mkt-t"><b>{m.title && m.title !== m.event ? m.title : m.event}</b><span className="muted">{m.title && m.title !== m.event ? `${m.event} · ` : ''}ends in {clock(m.closeTime / 1000 - now)}</span></div>
-              <button className={`btn sm ${room.myPick?.market === m.marketId && room.myPick.isYes ? 'gold' : 'ghost'}`} disabled={busy} onClick={() => pick(m, true)}>{m.yes}</button>
-              <button className={`btn sm ${room.myPick?.market === m.marketId && !room.myPick.isYes ? 'gold' : 'ghost'}`} disabled={busy} onClick={() => pick(m, false)}>{m.no}</button>
+              <button className={`btn sm ${room.myPick?.market === m.marketId && room.myPick.isYes ? 'gold' : 'ghost'}`} disabled={busy} onClick={() => pick(m, true)}>{m.yes}{m.yesPrice != null && <span className="num faint"> {cents(m.yesPrice)}</span>}</button>
+              <button className={`btn sm ${room.myPick?.market === m.marketId && !room.myPick.isYes ? 'gold' : 'ghost'}`} disabled={busy} onClick={() => pick(m, false)}>{m.no}{m.yesPrice != null && <span className="num faint"> {cents(1 - m.yesPrice)}</span>}</button>
             </div>
           ))}
         </div>

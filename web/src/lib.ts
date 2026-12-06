@@ -2,14 +2,14 @@ import { useCallback, useEffect, useState } from 'react';
 import { VersionedTransaction } from '@solana/web3.js';
 import type { WalletState } from './wallet';
 
-export interface Score { wallet: string; out: boolean; why?: string; pnl?: number; base?: number; pct?: number; trades?: number; pick?: { market: string; title: string | null; isYes: boolean; result?: 'won' | 'lost' | 'void' | 'pending' } }
+export interface Score { wallet: string; out: boolean; why?: string; pnl?: number; base?: number; pct?: number; trades?: number; pick?: { market: string; title: string | null; isYes: boolean; result?: 'won' | 'lost' | 'void' | 'pending'; usd?: number | null; price?: number | null; sig?: string | null; payout?: number | null } }
 export type Status = 'open' | 'live' | 'ending' | 'settled' | 'cancelled' | 'void' | 'pending';
 export interface Room {
   pda: string; title: string; mode: 'trading' | 'picks'; entry: number; maxPlayers: number; private: boolean;
   startTs: number; hostStart: boolean; paper: boolean; realBets: boolean; markets: string[] | null; roundSecs: number; rounds: number; endTs: number; creator: string; status: Status;
   players: { wallet: string; claimed: boolean; alive: boolean; bot?: boolean }[]; pot: number; round: number; roundStart: number; roundEnd: number;
   results: { round: number; scores: Score[] }[]; live: Score[] | null; winners: string[]; amounts: number[]; payout: number[];
-  settleDeadline: number | null; settleSig: string | null; resultsHash: string | null; myPick: { market: string; isYes: boolean; title: string } | null;
+  settleDeadline: number | null; settleSig: string | null; resultsHash: string | null; myPick: { market: string; isYes: boolean; title: string; usd: number | null; price: number | null; sig: string | null } | null;
 }
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
@@ -110,6 +110,8 @@ export async function signIn(wallet: WalletState): Promise<string> {
   return token;
 }
 /** free Phoenix accounts paid by Opposite's sponsor wallet: off for the devnet demo */
+/** real-money rooms (Phoenix mainnet perps, Jupiter bets): hidden while the product is a devnet demo */
+export const REAL_MODE = false;
 export const FREE_PHOENIX = false;
 /** open the player's Phoenix account with Opposite paying the rent; signs in first if needed */
 export async function freePhoenix(wallet: WalletState): Promise<{ registered: boolean; already?: boolean }> {

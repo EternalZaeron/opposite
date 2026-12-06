@@ -28,7 +28,7 @@ import {
   pipe, createTransactionMessage, setTransactionMessageFeePayer, setTransactionMessageLifetimeUsingBlockhash, appendTransactionMessageInstructions,
   compileTransaction, partiallySignTransaction, getBase64EncodedWireTransaction, AccountRole, type Address, type KeyPairSigner,
 } from '@solana/kit';
-import { phoenixFills, pmMarket, pmMarkets } from './sources.ts';
+import { phoenixFills, pmLivePrice, pmMarket, pmMarkets } from './sources.ts';
 
 const DIR = fileURLToPath(new URL('../.cache/', import.meta.url));
 mkdirSync(DIR, { recursive: true });
@@ -203,6 +203,7 @@ CREATE TABLE IF NOT EXISTS paper_tpsl (room TEXT NOT NULL, wallet TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS paper_pending (nonce TEXT PRIMARY KEY, room TEXT NOT NULL, wallet TEXT NOT NULL, json TEXT NOT NULL, expires_ms INTEGER NOT NULL);`);
 try { db.exec('ALTER TABLE picks ADD COLUMN bet_sig TEXT'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE picks ADD COLUMN usd REAL'); } catch { /* already there */ }
+try { db.exec('ALTER TABLE picks ADD COLUMN price REAL'); } catch { /* already there */ }
 db.exec('CREATE TABLE IF NOT EXISTS bots (room TEXT NOT NULL, wallet TEXT NOT NULL, PRIMARY KEY (room, wallet))');
 db.exec('CREATE TABLE IF NOT EXISTS sponsored (wallet TEXT PRIMARY KEY, ip TEXT NOT NULL, at_ms INTEGER NOT NULL, sig TEXT)');
 db.exec('CREATE TABLE IF NOT EXISTS bet_builds (sig TEXT, order_key TEXT PRIMARY KEY, room TEXT NOT NULL, wallet TEXT NOT NULL, round INTEGER NOT NULL, market TEXT NOT NULL, is_yes INTEGER NOT NULL, usd REAL NOT NULL, title TEXT, at_ms INTEGER NOT NULL)');
@@ -222,7 +223,7 @@ const hashPass = (p: string) => { const salt = randomBytes(12).toString('hex'); 
 const passOk = (p: string, stored: string) => { const [salt, h] = stored.split(':'); const x = scryptSync(p, salt, 32); return timingSafeEqual(x, Buffer.from(h, 'hex')); };
 
 // ---------------- scoring ----------------
-export interface Score { failed?: boolean; wallet: string; out: boolean; why?: string; pnl?: number; base?: number; pct?: number; trades?: number; pick?: { market: string; title: string | null; isYes: boolean; result?: 'won' | 'lost' | 'void' | 'pending' } }
+export interface Score { failed?: boolean; wallet: string; out: boolean; why?: string; pnl?: number; base?: number; pct?: number; trades?: number; pick?: { market: string; title: string | null; isYes: boolean; result?: 'won' | 'lost' | 'void' | 'pending'; usd?: number | null; price?: number | null; sig?: string | null; payout?: number | null } }
 
 /** Phoenix times can come as seconds, milliseconds or ISO strings */
 const secs = (v: unknown) => { const n = typeof v === 'string' && !/^\d+$/.test(v) ? Date.parse(v) / 1000 : Number(v); return n > 1e11 ? n / 1000 : n; };
@@ -328,11 +329,13 @@ async function scorePicks(room: RoomRow, round: number, alive: string[]): Promis
     const p = picks.get(w);
     if (!p) return { wallet: w, out: true, why: 'No pick' };
     const r = await resolution(p.market);
-    const pick = { market: p.market, title: p.title, isYes: !!p.is_yes };
+    const pick = { market: p.market, title: p.title, isYes: !!p.is_yes, usd: p.usd ?? null, price: p.price ?? null, sig: p.bet_sig ?? null };
+    // what the stake would pay: shares = stake / price, each worth $1 (or $0.50 on a 50-50 resolution)
+    const pays = (each: number) => (p.usd && p.price ? Math.round((p.usd / p.price) * each * 100) / 100 : null);
     if (!r.resolved) { done = false; return { wallet: w, out: false, pick: { ...pick, result: 'pending' as const } }; }
-    if (r.yesPays === 0.5) return { wallet: w, out: false, pick: { ...pick, result: 'void' as const } };
+    if (r.yesPays === 0.5) return { wallet: w, out: false, pick: { ...pick, result: 'void' as const, payout: pays(0.5) } };
     const won = (r.yesPays === 1) === !!p.is_yes;
-    return { wallet: w, out: !won, why: won ? undefined : 'Wrong pick', pick: { ...pick, result: won ? 'won' as const : 'lost' as const } };
+    return { wallet: w, out: !won, why: won ? undefined : 'Wrong pick', pick: { ...pick, result: won ? 'won' as const : 'lost' as const, payout: won ? pays(1) : p.usd ? 0 : null } };
   }));
   // the whole field went out: everyone stays
   if (done && s.length && s.every((x) => x.out)) return { s: s.map((x) => ({ ...x, out: false, why: 'Everyone missed: everyone stays' })), done };
@@ -720,7 +723,7 @@ async function roomView(row0: RoomRow, viewer?: string) {
     live = row.mode === 0 ? (row.paper ? cutTrading(await scorePaper(row, k, alive, t >= r1)).map((x) => ({ ...x, why: x.out ? (x.trades ? 'Would be out now' : 'No trade yet') : x.trades ? x.why : 'No trade yet' })) : await liveTrading(row, k, alive, Math.min(t, r1))) : (await scorePicks(row, k, alive)).s;
   }
   // picks stay hidden until the round they are for has started
-  const myPick = viewer ? (db.prepare('SELECT market, is_yes, title FROM picks WHERE room = ? AND round = ? AND wallet = ?').get(row.pda, pickRound(row), viewer) as any) : null;
+  const myPick = viewer ? (db.prepare('SELECT market, is_yes, title, usd, price, bet_sig FROM picks WHERE room = ? AND round = ? AND wallet = ?').get(row.pda, pickRound(row), viewer) as any) : null;
   const status = !chain ? 'pending' : chain.cancelled ? 'cancelled' : chain.settled ? 'settled' : t < row.start_ts ? 'open' : (t >= chain.startTs && players.length < 2) ? 'void' : (k >= row.rounds || alive.length <= 1) ? 'ending' : 'live';
   return {
     pda: row.pda, title: row.title, mode: row.mode === 0 ? 'trading' : 'picks', entry: row.entry, maxPlayers: row.max_players, private: !!row.private,
@@ -728,7 +731,7 @@ async function roomView(row0: RoomRow, viewer?: string) {
     players: entries.map((e) => ({ wallet: e.player, claimed: e.claimed, alive: alive.includes(e.player), ...(db.prepare('SELECT 1 FROM bots WHERE room = ? AND wallet = ?').get(row.pda, e.player) ? { bot: true } : {}) })),
     pot: chain ? chain.entryFee * chain.players : 0, round: Math.min(k, row.rounds), roundStart: r0, roundEnd: r1,
     results: rounds, live, winners: chain?.winners ?? [], amounts: chain?.amounts ?? [], payout: chain?.payout ?? [], settleDeadline: chain?.settleDeadline ?? null,
-    settleSig: row.settle_sig, resultsHash: row.results_hash, myPick: myPick ? { market: myPick.market, isYes: !!myPick.is_yes, title: myPick.title } : null,
+    settleSig: row.settle_sig, resultsHash: row.results_hash, myPick: myPick ? { market: myPick.market, isYes: !!myPick.is_yes, title: myPick.title, usd: myPick.usd ?? null, price: myPick.price ?? null, sig: myPick.bet_sig ?? null } : null,
   };
 }
 const liveCache = new Map<string, { at: number; v: Score[] }>();
@@ -757,7 +760,6 @@ function verifySig(pubkey: string, message: string, sigB64: string) {
   const key = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(enc.encode(address(pubkey)))]), format: 'der', type: 'spki' });
   return verify(null, Buffer.from(message, 'utf8'), key, Buffer.from(sigB64, 'base64'));
 }
-export const pickMessage = (room: string, round: number, market: string, isYes: boolean) => `Arena pick\nroom: ${room}\nround: ${round + 1}\nmarket: ${market}\nside: ${isYes ? 'YES' : 'NO'}`;
 
 type Out = { code: number; body: unknown };
 const ok = (body: unknown): Out => ({ code: 200, body });
@@ -835,9 +837,9 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
           .map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, yes: m.yesLabel ?? 'Yes', no: m.noLabel ?? 'No', closeTime: m.closeTime, icon: m.icon, category: m.category }));
         return ok({ round: k, roundStart: r0, roundEnd: r1, markets: list, real: true });
       }
-      const list = pmMarkets().filter((m) => m.closeTime / 1000 > Math.max(r0, now()) && m.closeTime / 1000 <= r1)
+      const list = pmMarkets().filter((m) => m.closeTime / 1000 > Math.max(r0, now()) && m.closeTime / 1000 <= r1 && m.yesPrice != null && m.yesPrice >= 0.02 && m.yesPrice <= 0.98)
         .slice(0, 150)
-        .map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, yes: m.yesLabel ?? 'Yes', no: m.noLabel ?? 'No', closeTime: m.closeTime, icon: m.icon, category: m.category }));
+        .map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, yes: m.yesLabel ?? 'Yes', no: m.noLabel ?? 'No', closeTime: m.closeTime, icon: m.icon, category: m.category, yesPrice: m.yesPrice }));
       return ok({ round: k, roundStart: r0, roundEnd: r1, markets: list });
     }
     const res = /^\/api\/arena\/results\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(p);
@@ -993,7 +995,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const row0 = isKey(b.room) ? roomRow(b.room) : undefined;
       if (!row0?.paper) return bad('No such paper room.', 404);
       const pend = db.prepare('SELECT json, expires_ms FROM paper_pending WHERE nonce = ? AND room = ? AND wallet = ?').get(String(b.nonce ?? ''), row0.pda, b.wallet) as { json: string; expires_ms: number } | undefined;
-      if (!pend || pend.expires_ms < Date.now()) return bad('That order expired. Place it again.');
+      if (!pend || pend.expires_ms < Date.now() || JSON.parse(pend.json).kind === 'pick') return bad('That order expired. Place it again.');
       const raw = Buffer.from(String(b.tx ?? ''), 'base64');
       if (raw.length < 100 || raw.length > 1232 || feePayerOf(raw) !== (await resolverKey()).address || !raw.includes(Buffer.from(String(b.nonce)))) return bad('This is not the transaction built for that order.');
       db.prepare('DELETE FROM paper_pending WHERE nonce = ?').run(String(b.nonce));
@@ -1063,6 +1065,8 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const rounds = Math.round(Number(b.rounds));
       // 0 = the host starts it with a button; until then it waits (at most a day, then it starts by itself)
       const hostStart = Number(b.startInMins) === 0;
+      // real-money rooms stay off while the product is a devnet demo (REAL_MODE=1 turns them on)
+      if (b.paper === false && process.env.REAL_MODE !== '1') return bad('Real-money rooms are off in this demo. Create a demo room.');
       const paper = mode === 0 && !!b.paper;
       const realBets = mode === 1 && b.paper === false;
       let marketsJson: string | null = null;
@@ -1173,25 +1177,56 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       return ok({ signature: sig });
     }
 
-    if (p === '/api/arena/pick') {
+    // ---- demo bets: a pick is a devnet transaction the player signs, with a virtual stake at Polymarket's live price ----
+    if (p === '/api/arena/pick/build' || p === '/api/arena/pick/order') {
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
       const row = isKey(b.room) ? roomRow(b.room) : undefined;
       if (!row || row.mode !== 1) return bad('No such picks room.', 404);
       if (row.real_bets) return bad('In this room a pick is a real bet: place it from the room.');
-      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
-      const { entries } = await chainState(row.pda);
-      if (!entries.some((e) => e.player === b.wallet)) return bad('Join the room first.');
-      const k = pickRound(row);
-      const r0 = row.start_ts + k * row.round_secs, r1 = r0 + row.round_secs;
-      if (k >= row.rounds) return bad('No round is left to pick for.');
-      if (!aliveAfter(entries.map((e) => e.player), roundsOf(row.pda)).includes(b.wallet)) return bad('You are out of this room.');
-      const m = pmMarket(String(b.market ?? ''));
-      if (!m) return bad('That market is not open on Polymarket.');
-      if (!(m.closeTime && m.closeTime / 1000 > r0 && m.closeTime / 1000 <= r1)) return bad('Pick a market that ends during this round.');
-      const isYes = !!b.isYes;
-      if (!verifySig(b.wallet, pickMessage(row.pda, k, m.marketId, isYes), String(b.signature ?? ''))) return bad('The signature does not match.', 403);
-      const title = `${m.eventTitle}${m.title && m.title !== m.eventTitle ? ` · ${m.title}` : ''} · ${isYes ? m.yesLabel ?? 'Yes' : m.noLabel ?? 'No'}`;
-      db.prepare('INSERT OR REPLACE INTO picks (room, round, wallet, market, is_yes, title, at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)').run(row.pda, k, b.wallet, m.marketId, isYes ? 1 : 0, title, Date.now());
-      return ok({ ok: true, round: k, title });
+      const check = async (market: string): Promise<string | { k: number; m: NonNullable<ReturnType<typeof pmMarket>> }> => {
+        const { entries } = await chainState(row.pda);
+        if (!entries.some((e) => e.player === b.wallet)) return 'Join the room first.';
+        const k = pickRound(row);
+        const r0 = row.start_ts + k * row.round_secs, r1 = r0 + row.round_secs;
+        if (k >= row.rounds) return 'No round is left to pick for.';
+        if (!aliveAfter(entries.map((e) => e.player), roundsOf(row.pda)).includes(b.wallet)) return 'You are out of this room.';
+        const m = pmMarket(market);
+        if (!m) return 'That market is not open on Polymarket.';
+        if (!(m.closeTime && m.closeTime / 1000 > Math.max(r0, now()) && m.closeTime / 1000 <= r1)) return 'Pick a market that ends during this round.';
+        return { k, m };
+      };
+      if (p === '/api/arena/pick/build') {
+        const usd = Math.round(Number(b.usd) * 100) / 100;
+        if (!(usd >= 1 && usd <= 1000)) return bad('A demo stake is $1 to $1,000.');
+        const c = await check(String(b.market ?? ''));
+        if (typeof c === 'string') return bad(c);
+        const isYes = !!b.isYes;
+        const yes = await pmLivePrice(c.m.marketId);
+        if (yes == null) return bad('Polymarket has no live price for this market right now.');
+        const price = Math.round((isYes ? yes : 1 - yes) * 10000) / 10000;
+        if (!(price >= 0.01 && price <= 0.99)) return bad('This side is priced at the limit (below 1¢ or above 99¢), so it can’t be picked.');
+        const side = isYes ? c.m.yesLabel ?? 'Yes' : c.m.noLabel ?? 'No';
+        const title = `${c.m.eventTitle}${c.m.title && c.m.title !== c.m.eventTitle ? ` · ${c.m.title}` : ''} · ${side}`;
+        const nonce = randomBytes(8).toString('hex');
+        const memo = `Opposite demo bet ${nonce}: $${usd} on "${title.slice(0, 200)}" at ${(price * 100).toFixed(1)}c, round ${c.k + 1}. Virtual dollars on devnet.`;
+        const tx = await build([ix(MEMO, [[address(b.wallet), AccountRole.READONLY_SIGNER]], new TextEncoder().encode(memo))]);
+        db.prepare('DELETE FROM paper_pending WHERE expires_ms < ?').run(Date.now());
+        db.prepare('INSERT INTO paper_pending (nonce, room, wallet, json, expires_ms) VALUES (?, ?, ?, ?, ?)').run(nonce, row.pda, b.wallet, JSON.stringify({ kind: 'pick', k: c.k, market: c.m.marketId, isYes, usd, price, title }), Date.now() + 120_000);
+        return ok({ tx, nonce, price, title });
+      }
+      const pend = db.prepare('SELECT json, expires_ms FROM paper_pending WHERE nonce = ? AND room = ? AND wallet = ?').get(String(b.nonce ?? ''), row.pda, b.wallet) as { json: string; expires_ms: number } | undefined;
+      const q = pend ? JSON.parse(pend.json) : null;
+      if (!pend || q?.kind !== 'pick' || pend.expires_ms < Date.now()) return bad('That bet expired. Place it again.');
+      const raw = Buffer.from(String(b.tx ?? ''), 'base64');
+      if (raw.length < 100 || raw.length > 1232 || feePayerOf(raw) !== (await resolverKey()).address || !raw.includes(Buffer.from(String(b.nonce)))) return bad('This is not the transaction built for that bet.');
+      db.prepare('DELETE FROM paper_pending WHERE nonce = ?').run(String(b.nonce));
+      // the chain checks the player's signature: an unsigned or forged transaction never lands
+      const sig = await sendRaw(raw.toString('base64'));
+      const c = await check(q.market);
+      if (typeof c === 'string') return bad(`Recorded on devnet but not counted: ${c}`);
+      if (c.k !== q.k) return bad('Recorded on devnet but not counted: the round started before it landed.');
+      db.prepare('INSERT OR REPLACE INTO picks (room, round, wallet, market, is_yes, title, at_ms, bet_sig, usd, price) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(row.pda, c.k, b.wallet, q.market, q.isYes ? 1 : 0, q.title, Date.now(), sig, q.usd, q.price);
+      return ok({ signature: sig, round: c.k, title: q.title, message: `Bet placed: $${q.usd} at ${(q.price * 100).toFixed(1)}¢, pays $${(q.usd / q.price).toFixed(2)} if right.` });
     }
     return bad('Not found.', 404);
   } catch (e) {
