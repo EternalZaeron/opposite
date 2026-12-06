@@ -668,6 +668,8 @@ async function tick() {
     db.prepare('DELETE FROM chat_sessions WHERE expires_ms < ?').run(Date.now());
     db.prepare('DELETE FROM paper_pending WHERE expires_ms < ?').run(Date.now());
     if (resCache.size > 5000) resCache.clear();
+    // the resolver pays every fee; the devnet RPC faucet is closed, so a low balance is only logged (top up at faucet.solana.com)
+    try { const r = await resolverKey(); const { value } = await rpc.getBalance(r.address).send(); if (value < 1_000_000_000n) console.warn(`resolver ${r.address} is low: ${Number(value) / 1e9} SOL. Top it up at https://faucet.solana.com`); } catch { /* next sweep */ }
     if (chainCache.size > 5000) chainCache.clear();
     // rooms whose create transaction never landed: built, never signed
     for (const w of db.prepare('SELECT pda FROM rooms WHERE settle_sig IS NULL AND created_ms < ? AND created_ms > ?').all(Date.now() - 15 * 60_000, Date.now() - 3 * 86400_000) as { pda: string }[]) {
