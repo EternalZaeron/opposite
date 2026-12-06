@@ -26,7 +26,7 @@ export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) 
         <a href="#/" className="back">Lobby</a>
         <div className="room-h">
           <div>
-            <div className="peek-game">{r.mode === 'trading' ? `${r.paper ? 'Demo perps · devnet' : 'Real perps · mainnet'} · ${!r.markets ? 'any Phoenix market' : r.markets.length === 1 ? `${r.markets[0]} only` : r.markets.join(', ')}` : r.realBets ? 'Polymarket picks · real bets via Jupiter' : `Polymarket picks · ${r.category === 'live' ? 'live sports only' : r.category ? `${r.category} only` : 'any market'}`}{r.private && <> · <Lock /> password</>}</div>
+            <div className="peek-game">{r.mode === 'trading' ? `${r.paper ? 'Demo perps · devnet' : 'Real perps · mainnet'} · ${!r.markets ? 'any Phoenix market' : r.markets.length === 1 ? `${r.markets[0]} only` : r.markets.join(', ')}` : r.realBets ? 'Prediction picks · real bets via Jupiter' : `Prediction picks · ${r.category === 'live' ? 'live sports only' : r.category ? `${r.category} only` : 'any market'}`}{r.private && <> · <Lock /> password</>}</div>
             <h1>{r.title}</h1>
           </div>
           {clockFor ? (
@@ -249,7 +249,7 @@ function Picker({ wallet, room, onPicked, now }: { wallet: WalletState; room: Ro
       {room.myPick && <p className="pnote">Your bet: <b>{room.myPick.title}</b>{room.myPick.usd && room.myPick.price ? <> · <span className="num">${room.myPick.usd} at {cents(room.myPick.price)}, pays ${(room.myPick.usd / room.myPick.price).toFixed(2)} if right</span></> : null}{room.myPick.sig && <> · <a href={explorer(room.myPick.sig)} target="_blank" rel="noreferrer">devnet transaction</a></>}. {room.realBets ? 'A new bet before the round starts replaces it as your pick; the old one stays yours on Jupiter.' : 'A new bet before the round starts replaces it.'}</p>}
       {note && !err && <p className="pnote">{note}</p>}
       {err && <p className="ferr">{err}</p>}
-      {d.markets.length === 0 ? <p className="pnote">{room.realBets ? 'No Polymarket market on Jupiter ends inside this round.' : room.category ? `No ${room.category === 'live' ? 'live sports game' : `${room.category} market`} on Polymarket ends inside this round right now. ${room.category === 'live' ? 'Live games show up here once they kick off.' : 'The list refreshes every few minutes.'}` : 'No Polymarket market ends inside this round.'}</p> : (
+      {d.markets.length === 0 ? <p className="pnote">{room.realBets ? 'No market on Jupiter ends inside this round.' : room.category ? `No ${room.category === 'live' ? 'live sports game' : `${room.category} market`} ends inside this round right now. ${room.category === 'live' ? 'Live games show up here once they kick off.' : 'The list refreshes every few minutes.'}` : 'No prediction market ends inside this round.'}</p> : (
         <div className="mkts">
           {list.map((m) => (
             <div key={m.marketId} className="mkt">

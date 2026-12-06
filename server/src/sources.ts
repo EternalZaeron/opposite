@@ -21,7 +21,7 @@ export async function phoenixFills(wallet: string): Promise<PhoenixFill[]> {
   return v;
 }
 
-export interface PmMarket { marketId: string; eventTitle: string; title: string; yesLabel: string; noLabel: string; closeTime: number; icon?: string; category: string; volume: number; /** Polymarket's price of the first outcome, 0..1 */ yesPrice: number | null; /** crypto, sports; live = the game is being played right now */ kinds: PickCat[] }
+export interface PmMarket { marketId: string; eventTitle: string; title: string; yesLabel: string; noLabel: string; closeTime: number; icon?: string; category: string; volume: number; /** Polymarket's price of the first outcome, 0..1 */ yesPrice: number | null; /** crypto, sports; live = the game is being played right now */ kinds: PickCat[]; /** when the market's window opens (up/down markets), unix seconds */ startTime?: number }
 export type PickCat = 'crypto' | 'sports' | 'live';
 const CRYPTO = /\b(bitcoin|btc|ethereum|eth|solana|sol|xrp|ripple|dogecoin|doge|crypto|bnb|hyperliquid|hype|cardano|ada|litecoin|ltc|memecoin|stablecoin|microstrategy)\b/i;
 let markets = new Map<string, PmMarket>();
@@ -60,10 +60,49 @@ async function refresh() {
 }
 
 export function startSources() {
+  startUpDown();
   const loop = () => refresh().catch((e) => console.warn('polymarket', (e as Error).message)).finally(() => setTimeout(loop, 3 * 60_000));
   loop();
 }
-export const pmMarket = (id: string) => markets.get(id);
+// ---- crypto Up or Down: 15-minute, hourly and 4-hour windows for BTC, ETH, SOL, XRP, read series by series ----
+// (they trade little each, so the volume-sorted list above never reaches them)
+const UPDOWN_SLUGS = ['btc', 'eth', 'sol', 'solana', 'xrp'].flatMap((c) => ['15m', 'hourly', '4h'].map((w) => `${c}-up-or-down-${w}`));
+let seriesIds: { at: number; ids: string[] } = { at: 0, ids: [] };
+let updown = new Map<string, PmMarket>();
+async function refreshUpDown() {
+  if (Date.now() - seriesIds.at > 6 * 3600_000) {
+    const ids: string[] = [];
+    for (const slug of UPDOWN_SLUGS) {
+      const r = await fetch(`${GAMMA}/series?slug=${slug}`, { signal: AbortSignal.timeout(10_000) }).catch(() => null);
+      const d: any[] = r?.ok ? await r.json().catch(() => []) : [];
+      if (d[0]?.id && d[0]?.active !== false) ids.push(String(d[0].id));
+    }
+    if (ids.length) seriesIds = { at: Date.now(), ids };
+  }
+  const next = new Map<string, PmMarket>();
+  const from = new Date().toISOString();
+  for (const id of seriesIds.ids) {
+    const r = await fetch(`${GAMMA}/events?series_id=${id}&closed=false&end_date_min=${from}&limit=50&order=endDate&ascending=true`, { signal: AbortSignal.timeout(15_000) }).catch(() => null);
+    const evs: any[] = r?.ok ? await r.json().catch(() => []) : [];
+    for (const ev of evs) for (const m of ev.markets ?? []) {
+      let outs: string[] = [], px: number[] = [];
+      try { outs = JSON.parse(m.outcomes ?? '[]'); px = JSON.parse(m.outcomePrices ?? '[]').map(Number); } catch { /* skip */ }
+      if (outs.length !== 2 || !m.endDate || m.acceptingOrders === false || m.closed) continue;
+      const start = Date.parse(m.eventStartTime ?? ev.startTime ?? '');
+      next.set(`POLY-${m.id}`, {
+        marketId: `POLY-${m.id}`, eventTitle: ev.title ?? m.question, title: m.question, yesLabel: outs[0], noLabel: outs[1],
+        closeTime: Date.parse(m.endDate), icon: m.icon || ev.icon || undefined, category: 'crypto', volume: Number(m.volume24hr) || 0,
+        yesPrice: px[0] > 0 && px[0] < 1 ? px[0] : null, kinds: ['crypto'], startTime: start > 0 ? start / 1000 : undefined,
+      });
+    }
+  }
+  if (next.size) updown = next;
+}
+export function startUpDown() {
+  const loop = () => refreshUpDown().catch((e) => console.warn('updown', (e as Error).message)).finally(() => setTimeout(loop, 2 * 60_000));
+  loop();
+}
+export const pmMarket = (id: string) => markets.get(id) ?? updown.get(id);
 /** the live price of the first outcome (0..1) straight from Polymarket; null when it can't be read or the market is closed */
 export async function pmLivePrice(id: string): Promise<number | null> {
   const n = /^POLY-(\d+)$/.exec(id)?.[1];
@@ -75,4 +114,5 @@ export async function pmLivePrice(id: string): Promise<number | null> {
   try { px = JSON.parse(g.outcomePrices ?? '[]').map(Number); } catch { /* none */ }
   return px[0] > 0 && px[0] < 1 ? px[0] : null;
 }
-export const pmMarkets = () => [...markets.values()].sort((a, b) => b.volume - a.volume);
+/** up/down windows first by when they close (the next one is the one to pick), then everything else by volume */
+export const pmMarkets = () => [...[...updown.values()].sort((a, b) => a.closeTime - b.closeTime), ...[...markets.values()].filter((m) => !updown.has(m.marketId)).sort((a, b) => b.volume - a.volume)];

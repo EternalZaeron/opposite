@@ -937,7 +937,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
           .map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, yes: m.yesLabel ?? 'Yes', no: m.noLabel ?? 'No', closeTime: m.closeTime, icon: m.icon, category: m.category }));
         return ok({ round: k, roundStart: r0, roundEnd: r1, markets: list, real: true });
       }
-      const list = pmMarkets().filter((m) => m.closeTime / 1000 > Math.max(r0, now()) && m.closeTime / 1000 <= r1 && m.yesPrice != null && m.yesPrice >= 0.05 && m.yesPrice <= 0.95 && catOk(row, m))
+      const list = pmMarkets().filter((m) => m.closeTime / 1000 > Math.max(r0, now()) && m.closeTime / 1000 <= r1 && m.yesPrice != null && m.yesPrice >= 0.05 && m.yesPrice <= 0.95 && catOk(row, m) && !(m.startTime && m.startTime < r0))
         .slice(0, 150)
         .map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, yes: m.yesLabel ?? 'Yes', no: m.noLabel ?? 'No', closeTime: m.closeTime, icon: m.icon, category: m.category, yesPrice: m.yesPrice }));
       return ok({ round: k, roundStart: r0, roundEnd: r1, markets: list });
@@ -1202,12 +1202,16 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
         if (!list.length || list.length > 30) return bad('Pick 1 to 30 markets, or allow any.');
         marketsJson = JSON.stringify(list);
       }
-      const startTs = now() + (hostStart ? 86400 : Math.round(Number(b.startInMins) * 60));
+      // picks rounds start on the clock (:00, :15, …), so each lines up with Polymarket's up/down windows
+      const grid = mode === 1 ? (roundSecs <= 3600 && 3600 % roundSecs === 0 ? roundSecs : roundSecs % 3600 === 0 ? 3600 : 0) : 0;
+      const rawStart = now() + (hostStart ? 86400 : Math.round(Number(b.startInMins) * 60));
+      const startTs = grid ? Math.ceil(rawStart / grid) * grid : rawStart;
       if (hostStart && mode === 1) return bad('Picks rooms start at a set time, so everyone can pick for round 1.');
       if (String(b.payout) === 'even' && maxPlayers > 14) return bad('An even split pays at most 14 players: pick a payout table for bigger rooms.');
       if (!(entry >= 1 && entry <= 1000)) return bad('Entry must be between 1 and 1,000 test dollars.');
       if (!(maxPlayers >= 2 && maxPlayers <= 64)) return bad('A room takes 2 to 64 players.');
-      if (!(roundSecs >= (mode === 0 ? 15 * 60 : 3600) && roundSecs <= 7 * 86400)) return bad(mode === 0 ? 'Rounds last 15 minutes to 7 days.' : 'Picks rounds last 1 hour to 7 days.');
+      const minRound = mode === 0 || !pickCat || pickCat === 'crypto' ? 15 * 60 : 3600;
+      if (!(roundSecs >= minRound && roundSecs <= 7 * 86400)) return bad(mode === 0 ? 'Rounds last 15 minutes to 7 days.' : minRound < 3600 ? 'Picks rounds last 15 minutes to 7 days.' : 'Sports picks rounds last 1 hour to 7 days.');
       if (!(rounds >= 1 && rounds <= 10)) return bad('1 to 10 rounds.');
       if (!hostStart && !(Number(b.startInMins) >= 2 && Number(b.startInMins) <= 7 * 1440)) return bad('The room starts 2 minutes to 7 days from now.');
       // payout by place: winner takes all, top 3 (50/30/20), or split evenly among whoever is left
@@ -1323,9 +1327,10 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
         if (k >= row.rounds) return 'No round is left to pick for.';
         if (!aliveAfter(entries.map((e) => e.player), roundsOf(row.pda)).includes(b.wallet)) return 'You are out of this room.';
         const m = pmMarket(market);
-        if (!m) return 'That market is not open on Polymarket.';
+        if (!m) return 'That market is no longer open.';
         if (!(m.closeTime && m.closeTime / 1000 > Math.max(r0, now()) && m.closeTime / 1000 <= r1)) return 'Pick a market that ends during this round.';
         if (!catOk(row, m)) return `This room plays ${CAT_NAME[row.pick_cat!]} markets only.`;
+        if (m.startTime && m.startTime < r0) return 'This window opens before the round starts, so it can’t be picked for it.';
         return { k, m };
       };
       if (p === '/api/arena/pick/build') {
@@ -1336,7 +1341,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
         if (typeof c === 'string') return bad(c);
         const isYes = !!b.isYes;
         const yes = await pmLivePrice(c.m.marketId);
-        if (yes == null) return bad('Polymarket has no live price for this market right now.');
+        if (yes == null) return bad('This market has no live price right now.');
         const price = Math.round((isYes ? yes : 1 - yes) * 10000) / 10000;
         if (!(price >= 0.05 && price <= 0.95)) return bad('This side is almost decided (priced under 5¢ or over 95¢), so it can’t be picked.');
         const side = isYes ? c.m.yesLabel ?? 'Yes' : c.m.noLabel ?? 'No';

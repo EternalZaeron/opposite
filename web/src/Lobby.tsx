@@ -50,7 +50,7 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
     <section className="hero">
       <div className="hero-in">
         <h1>Last one standing<br />takes the pot.</h1>
-        <p>Everyone pays the same buy-in. Each round the weaker half is out: by the return on demo perps at Phoenix prices, or by a wrong call on Polymarket. Whoever is left is paid by place.</p>
+        <p>Everyone pays the same buy-in. Each round the weaker half is out: by the return on demo perps at Phoenix prices, or by a wrong call on a prediction. Whoever is left is paid by place.</p>
         <div className="hero-act">
           <button className="btn gold" onClick={() => setCreating(true)}>Create a room</button>
           {counts.upcoming > 0 && <button className="btn ghost" onClick={findSeat} title="Opens the soonest room with a free seat">Find a seat</button>}
@@ -67,7 +67,7 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
         <div className="fgroup">
           <div className="fgroup-t">Game</div>
           {(['all', 'trading', 'picks'] as Filter[]).map((g) => (
-            <button key={g} className={`fopt${game === g ? ' on' : ''}`} onClick={() => setGame(g)}>{g === 'all' ? 'All games' : g === 'trading' ? 'Perps trading' : 'Polymarket picks'}</button>
+            <button key={g} className={`fopt${game === g ? ' on' : ''}`} onClick={() => setGame(g)}>{g === 'all' ? 'All games' : g === 'trading' ? 'Perps trading' : 'Prediction picks'}</button>
           ))}
         </div>
         {wallet.pubkey && (
@@ -131,7 +131,7 @@ function Peek({ r, wallet, now }: { r: Room; wallet: WalletState; now: number })
   return (
     <div className="peek-in">
       <div className="peek-h">
-        <div className="peek-game">{r.mode === 'trading' ? 'Perps trading · Phoenix' : 'Polymarket picks'}{r.private && <> · <Lock /> password</>}</div>
+        <div className="peek-game">{r.mode === 'trading' ? 'Perps trading · Phoenix' : 'Prediction picks'}{r.private && <> · <Lock /> password</>}</div>
         <h2>{r.title}</h2>
         <div className="peek-when">{r.status === 'open' && r.hostStart ? 'Starts when the host starts it' : r.status === 'open' ? <>Starts {startLabel(r.startTs)} · in <b className="num">{clock(r.startTs - now)}</b></> : STATE[r.status]}</div>
       </div>
@@ -170,8 +170,8 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
   const [dm] = usePoll<{ markets: DeskMarket[] }>(f.mode === 'trading' ? '/api/arena/desk/markets' : null, 60_000);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const lengths = f.mode === 'trading' ? [15, 30, 60, 240, 1440] : [60, 240, 720, 1440, 4320];
-  useEffect(() => { if (!lengths.includes(f.roundMins)) setF((x) => ({ ...x, roundMins: lengths[0] })); }, [f.mode]); // eslint-disable-line
+  const lengths = f.mode === 'trading' ? [15, 30, 60, 240, 1440] : f.category === 'sports' || f.category === 'live' ? [60, 120, 240, 720, 1440, 4320] : [15, 60, 240, 720, 1440, 4320];
+  useEffect(() => { if (!lengths.includes(f.roundMins)) setF((x) => ({ ...x, roundMins: lengths[0] })); }, [f.mode, f.category]); // eslint-disable-line
   const num = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setF({ ...f, [k]: Number(e.target.value) });
   const pool = f.entry * f.maxPlayers;
   const STARTS = [[0, 'When I press Start'], [5, 'In 5 minutes'], [15, 'In 15 minutes'], [30, 'In 30 minutes'], [60, 'In 1 hour'], [180, 'In 3 hours'], [720, 'In 12 hours'], [1440, 'Tomorrow, same time']] as const;
@@ -194,7 +194,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
           <div className="fl span2"><span>Game</span>
             <div className="seg">
               <button className={f.mode === 'trading' ? 'on' : ''} onClick={() => setF({ ...f, mode: 'trading' })}>Perps trading</button>
-              <button className={f.mode === 'picks' ? 'on' : ''} onClick={() => setF({ ...f, mode: 'picks', startInMins: f.startInMins === 0 ? 15 : f.startInMins })}>Polymarket picks</button>
+              <button className={f.mode === 'picks' ? 'on' : ''} onClick={() => setF({ ...f, mode: 'picks', startInMins: f.startInMins === 0 ? 15 : f.startInMins })}>Prediction picks</button>
             </div>
           </div>
           {REAL_MODE && (
@@ -211,7 +211,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
                 {([['', 'Any'], ['crypto', 'Crypto'], ['sports', 'Sports'], ['live', 'Live sports']] as const).map(([v, t]) => <button key={v} className={f.category === v ? 'on' : ''} onClick={() => setF({ ...f, category: v })}>{t}</button>)}
               </div>
               {f.category === 'live' && <span className="faint">Games already being played when you pick. Short rounds (1–3 hours) fit best.</span>}
-              {f.category === 'crypto' && <span className="faint">Most crypto markets end daily or weekly: a round of a day or longer finds the most.</span>}
+              {f.category === 'crypto' && <span className="faint">With 15-minute or 1-hour rounds, each round is BTC, ETH, SOL or XRP up or down over exactly that window. Longer rounds add price-level markets.</span>}
             </div>
           )}
           {f.mode === 'trading' && (
@@ -248,7 +248,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
         <p className="fnote">
           {f.mode === 'trading'
             ? f.paper ? 'Demo on devnet: everyone gets a virtual $10,000 and trades perps here at Phoenix live prices, with market and limit orders, take-profit, stop and leverage up to each market’s max. Every order is a devnet transaction the player signs. Each round, players are ranked by the change in their equity over that round. No trade in a round means out. The bottom half is out.' : 'Real money: players trade Phoenix perps from the room with their own USDC, and only orders placed in the room count. Each round, players are ranked by the result of those orders over exactly that round, closed and open, less fees, against the most their Phoenix account held. No trade in a round means out. The bottom half is out.'
-            : f.paper ? 'Demo on devnet: before each round, every player bets a virtual stake on a side of a Polymarket market that ends inside it, at Polymarket’s live price. Each bet is a devnet transaction the player signs. A wrong pick or no pick means out. If everyone misses, everyone stays.' : 'Real bets: before each round, every player buys a side of a Polymarket market that ends inside it, with their own USDC through Jupiter (from $5). The bet only counts once it has landed on Solana, and you keep what it pays. A wrong pick or no pick means out. If everyone misses, everyone stays.'}
+            : f.paper ? 'Demo on devnet: before each round, every player bets a virtual stake on a side of a prediction market that ends inside it, at its live price. Each bet is a devnet transaction the player signs. A wrong pick or no pick means out. If everyone misses, everyone stays.' : 'Real bets: before each round, every player buys a side of a prediction market that ends inside it, with their own USDC through Jupiter (from $5). The bet only counts once it has landed on Solana, and you keep what it pays. A wrong pick or no pick means out. If everyone misses, everyone stays.'}
           {' '}With every seat taken the prize pool is <b className="num">{money(pool)}</b>.
         </p>
         {(problem || err) && <p className="ferr">{problem ?? err}</p>}
