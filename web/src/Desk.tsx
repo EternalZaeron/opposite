@@ -283,12 +283,23 @@ export function Desk({ room, wallet }: { room: Room; wallet: WalletState }) {
   const long = side === 'buy';
   const tp = withTpSl ? numOrNull(tpText) : null;
   const sl = withTpSl ? numOrNull(slText) : null;
-  const estLiq = e.liq ? e.liq(ref, long, lev) : null;
+  // what the position becomes: an add merges entry and margin (as the server does), a reduce keeps the old one
+  const heldNow = e.positions.find((p) => p.symbol === m.symbol);
+  const delta = (long ? usd : -usd) / ref;
+  const after = (heldNow?.size ?? 0) + delta;
+  const reduces = !!heldNow && Math.sign(heldNow.size) !== Math.sign(delta) && (Math.abs(after * ref) < 0.01 || Math.sign(after) === Math.sign(heldNow.size));
+  const adds = !!heldNow && Math.sign(heldNow.size) === Math.sign(delta);
+  const mergedEntry = adds ? (heldNow!.size * heldNow!.entry + delta * ref) / after : ref;
+  const mergedLev = adds && heldNow!.lev ? (Math.abs(after) * mergedEntry) / ((Math.abs(heldNow!.size) * heldNow!.entry) / heldNow!.lev + usd / lev) : lev;
+  const estLiq = !e.liq ? null : reduces ? heldNow!.liq ?? null : e.liq(mergedEntry, long, mergedLev);
+  // margin this order takes, as the server counts it: a limit holds all of it; a reduce none; a flip frees the old position's first
+  const needs = type === 'limit' || !heldNow || adds ? margin : reduces ? 0 : Math.max(0, Math.abs(after * ref) / lev - (heldNow.margin ?? 0));
   const why = !live ? 'Trading opens when the room starts.'
     : type === 'limit' && !limit ? 'Set a limit price.'
     : type === 'limit' && (long ? limit! >= m.mark : limit! <= m.mark) ? `A limit ${long ? 'buy goes below' : 'sell goes above'} the current price. For an instant fill use Market.`
     : usd < e.minUsd ? `Minimum order is ${money(e.minUsd)}.`
-    : margin > e.free + 1e-9 ? `Needs ${money(margin)} of margin; ${money(e.free)} is free.`
+    : needs > e.free + 1e-9 ? `Needs ${money(needs)} of margin; ${money(Math.max(0, e.free))} is free.`
+    : withTpSl && (tp != null || sl != null) && reduces ? 'This order only reduces your position, so it can’t carry a take-profit or stop. Use TP/SL on the position.'
     : tp != null && !(long ? tp > ref : tp < ref) ? `Take-profit goes ${long ? 'above' : 'below'} the entry for a ${long ? 'long' : 'short'}.`
     : sl != null && !(long ? sl < ref : sl > ref) ? `Stop goes ${long ? 'below' : 'above'} the entry for a ${long ? 'long' : 'short'}.`
     : null;
@@ -363,7 +374,7 @@ export function Desk({ room, wallet }: { room: Room; wallet: WalletState }) {
             <dl className="dk-sum">
               <div><dt>Size</dt><dd className="num">{usd > 0 ? `${(usd / ref).toPrecision(4)} ${m.symbol}` : '—'}</dd></div>
               <div><dt>Margin</dt><dd className="num">{usd > 0 ? money(margin) : '—'}</dd></div>
-              <div><dt>Liq. price</dt><dd className="num">{estLiq != null ? (usd > 0 ? price(estLiq) : '—') : 'set by Phoenix'}</dd></div>
+              <div><dt>{adds ? 'Liq. price after' : 'Liq. price'}</dt><dd className="num">{!e.liq ? 'set by Phoenix' : usd > 0 && estLiq != null ? price(estLiq) : '—'}</dd></div>
               <div><dt>Fee</dt><dd className="num">{e.feeRate != null ? (usd > 0 ? money(usd * e.feeRate) : '—') : 'Phoenix taker fee'}</dd></div>
             </dl>
             <button className={`btn gold wide dk-go ${long ? 'buy' : 'sell'}`} disabled={!!why || !!busy} onClick={() => act('order', () => e.place({ symbol: m.symbol, side, usd, lev, type, price: limit ?? undefined, tp, sl })).then(() => { setUsdText(''); }, () => {})}>
@@ -391,7 +402,7 @@ export function Desk({ room, wallet }: { room: Room; wallet: WalletState }) {
               return (
                 <Fragment key={p.key}>
                   <tr className={p.symbol === m.symbol ? 'cur' : ''} onClick={() => setSymbol(p.symbol)}>
-                    <td><span className={`dk-dir ${p.size > 0 ? 'up' : 'down'}`}>{p.size > 0 ? 'Long' : 'Short'}</span> <b>{p.symbol}</b>{p.lev ? <span className="faint num"> {p.lev}×</span> : null}</td>
+                    <td><span className={`dk-dir ${p.size > 0 ? 'up' : 'down'}`}>{p.size > 0 ? 'Long' : 'Short'}</span> <b>{p.symbol}</b>{p.lev ? <span className="faint num"> {+p.lev.toFixed(1)}×</span> : null}</td>
                     <td className="r num hide-n">{money(notional)}</td>
                     <td className="r num hide-n">{price(p.entry)}</td>
                     <td className="r num hide-n">{p.mark ? price(p.mark) : '—'}</td>
