@@ -100,7 +100,7 @@ export const PAYOUTS = [
 /** one signed message (not a transaction) gives a token for chat and paper orders; kept per wallet in this browser */
 const TOKEN = (w: string) => `arena.chat.${w}`;
 export const readToken = (w: string) => { try { return localStorage.getItem(TOKEN(w)); } catch { return null; } };
-export const saveToken = (w: string, t: string | null) => { try { t ? localStorage.setItem(TOKEN(w), t) : localStorage.removeItem(TOKEN(w)); } catch { /* private mode */ } };
+export const saveToken = (w: string, t: string | null) => { try { t ? localStorage.setItem(TOKEN(w), t) : localStorage.removeItem(TOKEN(w)); } catch { /* private mode */ } dispatchEvent(new Event('arena-token')); };
 export async function signIn(wallet: WalletState): Promise<string> {
   if (!wallet.pubkey) throw new Error('Connect a wallet first.');
   const { message } = await post<{ message: string }>('/api/arena/chat-auth/message', { wallet: wallet.pubkey });
@@ -108,4 +108,11 @@ export async function signIn(wallet: WalletState): Promise<string> {
   const { token } = await post<{ token: string }>('/api/arena/chat-auth/verify', { wallet: wallet.pubkey, signature });
   saveToken(wallet.pubkey, token);
   return token;
+}
+/** open the player's Phoenix account with Opposite paying the rent; signs in first if needed */
+export async function freePhoenix(wallet: WalletState): Promise<{ registered: boolean; already?: boolean }> {
+  if (!wallet.pubkey) throw new Error('Connect a wallet first.');
+  const token = readToken(wallet.pubkey) ?? await signIn(wallet);
+  try { return await post('/api/arena/real/register-free', {}, { 'x-arena-token': token }); }
+  catch (e) { if (/Sign in/.test((e as Error).message)) saveToken(wallet.pubkey, null); throw e; }
 }

@@ -17,6 +17,7 @@ import { rpc as mainnetRpc } from './mainnet.ts';
 import { jupBuildOrder } from './jupiter.ts';
 import { jupMarket, jupMarkets } from './jupcat.ts';
 import { geoBlocked } from './geo.ts';
+import { sponsorPhoenixAccount, sponsorBalance } from './sponsor.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, createPublicKey, verify, scryptSync, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
@@ -195,6 +196,7 @@ try { db.exec('ALTER TABLE equity ADD COLUMN end_eq REAL'); } catch { /* already
 try { db.exec('ALTER TABLE rooms ADD COLUMN real_bets INTEGER NOT NULL DEFAULT 0'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE picks ADD COLUMN bet_sig TEXT'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE picks ADD COLUMN usd REAL'); } catch { /* already there */ }
+db.exec('CREATE TABLE IF NOT EXISTS sponsored (wallet TEXT PRIMARY KEY, ip TEXT NOT NULL, at_ms INTEGER NOT NULL, sig TEXT)');
 db.exec('CREATE TABLE IF NOT EXISTS bet_builds (sig TEXT, order_key TEXT PRIMARY KEY, room TEXT NOT NULL, wallet TEXT NOT NULL, round INTEGER NOT NULL, market TEXT NOT NULL, is_yes INTEGER NOT NULL, usd REAL NOT NULL, title TEXT, at_ms INTEGER NOT NULL)');
 db.exec(`
 CREATE TABLE IF NOT EXISTS paper_cash (room TEXT NOT NULL, wallet TEXT NOT NULL, cash REAL NOT NULL, PRIMARY KEY (room, wallet));
@@ -615,7 +617,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
   if (!p.startsWith('/api/arena')) return null;
   const method = req.method ?? 'GET';
   // Phoenix and Jupiter are closed to some countries: real-money orders are never relayed for visitors from them
-  if (method === 'POST' && /^\/api\/arena\/(real\/(order|close|register)|bet\/order)$/.test(p) && geoBlocked(req)) return bad('Real-money trading is not available in your region. Paper rooms are.', 403);
+  if (method === 'POST' && /^\/api\/arena\/(real\/(order|close|register|register-free)|bet\/order)$/.test(p) && geoBlocked(req)) return bad('Real-money trading is not available in your region. Paper rooms are.', 403);
   try {
     if (p === '/api/arena/config') return ok({ program: ARENA_PROGRAM, mint: await arenaMint(), cluster: 'devnet', resolver: (await resolverKey()).address });
     if (p === '/api/arena/rooms' && method === 'GET') {
@@ -631,6 +633,11 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       return ok(await roomView(row, isKey(viewer) ? viewer : undefined));
     }
     // ---- real perps: orders are built here, signed in the player's wallet, and sent by us, so we know which trades are Opposite's ----
+    if (p === '/api/arena/sponsor') {
+      const { sponsorKey } = await import('./sponsor.ts');
+      const bal = await sponsorBalance().catch(() => 0);
+      return ok({ address: (await sponsorKey()).address, sol: bal / 1e9, accountsLeft: Math.floor(bal / 8_400_000) });
+    }
     const rv = /^\/api\/arena\/real\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(p);
     if (rv) {
       const w = url.searchParams.get('wallet');
@@ -771,6 +778,33 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
         }
       }
       return bad(`The bet was sent (${sig.slice(0, 8)}…) but hasn't confirmed yet. Reload in a minute: it is recorded once Solana confirms it.`);
+    }
+
+    // a free Phoenix account at sign-up: Opposite pays the rent, the player signs nothing
+    if (p === '/api/arena/real/register-free') {
+      const sess = db.prepare('SELECT wallet, expires_ms FROM chat_sessions WHERE token = ?').get(String(req.headers['x-arena-token'] ?? '')) as { wallet: string; expires_ms: number } | undefined;
+      if (!sess || sess.expires_ms < Date.now()) return bad('Sign in first.', 401);
+      const w = sess.wallet;
+      if ((await phoenixAccount(w)).registered) return ok({ registered: true, already: true });
+      if (db.prepare('SELECT 1 FROM sponsored WHERE wallet = ?').get(w)) return bad('Your free Phoenix account is on its way. Reload in a minute.');
+      const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',').at(-1)!.trim();
+      const day = Date.now() - 86_400_000;
+      const PER_IP = 3, PER_DAY = Number(process.env.SPONSOR_DAILY ?? 100);
+      if ((db.prepare('SELECT COUNT(*) n FROM sponsored WHERE ip = ? AND at_ms > ?').get(ip, day) as { n: number }).n >= PER_IP) return bad('Free accounts are limited per connection. You can create it yourself for about 0.0084 SOL.', 429);
+      if ((db.prepare('SELECT COUNT(*) n FROM sponsored WHERE at_ms > ?').get(day) as { n: number }).n >= PER_DAY) return bad('Today’s free accounts are used up. You can create it yourself for about 0.0084 SOL.', 429);
+      // a wallet that has never made a mainnet transaction is a fresh key: those don't get free accounts
+      const hist = await mainnetRpc<any[]>('getSignaturesForAddress', [w, { limit: 1 }]).catch(() => []);
+      if (!hist.length) return bad('This wallet has no history on Solana mainnet yet. Add some USDC to it first, then try again.');
+      if ((await sponsorBalance()) < 15_000_000) return bad('Free account creation is paused. You can create it yourself for about 0.0084 SOL.', 503);
+      db.prepare('INSERT INTO sponsored (wallet, ip, at_ms) VALUES (?, ?, ?)').run(w, ip, Date.now());
+      try {
+        const sig = await sponsorPhoenixAccount(w);
+        db.prepare('UPDATE sponsored SET sig = ? WHERE wallet = ?').run(sig, w);
+        return ok({ registered: true, signature: sig });
+      } catch (e) {
+        db.prepare('DELETE FROM sponsored WHERE wallet = ?').run(w);
+        return bad((e as Error).message);
+      }
     }
 
     if (p === '/api/arena/paper/order') {

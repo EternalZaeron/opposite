@@ -104,12 +104,13 @@ async function blockhash() {
 }
 
 /** Instructions that create the user's Phoenix trader account (no referral code). Phoenix co-signs as onboarder. */
-export async function phoenixRegisterIxs(authority: string) {
-  const d: any = await call('/v1/exchange/build-register-ixs', { traderAuthority: authority, txFeePayer: authority });
+/** the cross account is made for 32 positions, the smallest Phoenix allows: its rent is about 0.0084 SOL instead of 0.028 for 128 */
+export async function phoenixRegisterIxs(authority: string, payer = authority) {
+  const d: any = await call('/v1/exchange/build-register-ixs', { traderAuthority: authority, txFeePayer: payer, maxPositions: 32 });
   return { instructions: d.instructions, onboarder: d.traderOnboarder, ...(await blockhash()) };
 }
-export async function phoenixRegisterSend(authority: string, transaction: string) {
-  return call('/v1/exchange/send-register-ixs', { traderAuthority: authority, txFeePayer: authority, transaction });
+export async function phoenixRegisterSend(authority: string, transaction: string, payer = authority) {
+  return call('/v1/exchange/send-register-ixs', { traderAuthority: authority, txFeePayer: payer, transaction });
 }
 
 /**

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useWallet, WALLETS, type WalletState } from './wallet';
-import { money, post, short, usePoll } from './lib';
+import { freePhoenix, money, post, readToken, short, signIn, usePoll } from './lib';
 import { Lobby } from './Lobby';
 import { RoomPage } from './Room';
 
@@ -27,6 +27,46 @@ export default function App() {
         <WalletButton wallet={wallet} />
       </header>
       {room ? <RoomPage wallet={wallet} pda={room} /> : <Lobby wallet={wallet} />}
+      <Welcome wallet={wallet} />
+    </div>
+  );
+}
+
+/** first visit with a wallet: sign in once (a message, not a transaction) and get a Phoenix account paid for by Opposite */
+function Welcome({ wallet }: { wallet: WalletState }) {
+  const w = wallet.pubkey;
+  const seen = (x: string) => { try { return !!localStorage.getItem('arena.welcome.' + x); } catch { return false; } };
+  const [open, setOpen] = useState(false);
+  const [step, setStep] = useState<'ask' | 'sign' | 'phoenix' | 'done'>('ask');
+  const [note, setNote] = useState<string | null>(null);
+  useEffect(() => { setOpen(!!w && !readToken(w) && !seen(w)); setStep('ask'); setNote(null); }, [w]);
+  if (!open || !w) return null;
+  const close = () => { try { localStorage.setItem('arena.welcome.' + w, '1'); } catch { /* private mode */ } setOpen(false); };
+  const go = async () => {
+    setNote(null);
+    try { setStep('sign'); await signIn(wallet); }
+    catch (e) { setStep('ask'); setNote(/reject|cancel|denied/i.test((e as Error).message) ? 'You cancelled it in your wallet.' : (e as Error).message); return; }
+    setStep('phoenix');
+    try { const r = await freePhoenix(wallet); setNote(r.already ? 'This wallet already has a Phoenix account. You’re all set.' : 'Your Phoenix account is open. Deposit USDC on Phoenix when you want to play real-money perps rooms.'); }
+    catch (e) { setNote(`You’re signed in. The Phoenix account wasn’t opened: ${(e as Error).message}`); }
+    setStep('done');
+  };
+  return (
+    <div className="modal-back" onClick={(e) => e.target === e.currentTarget && step !== 'sign' && step !== 'phoenix' && close()}>
+      <div className="modal welcome">
+        <div className="modal-h"><h2>Welcome to Opposite</h2></div>
+        <div className="welcome-b">
+          <p>Sign in with this wallet: one message to sign, not a transaction. Nothing is spent.</p>
+          <p>We also open your Phoenix trading account, which real-money perps rooms use. Opposite pays its Solana rent, so it costs you nothing, and you don’t sign anything for it.</p>
+          {note && <p className={step === 'done' ? 'welcome-ok' : 'ferr'}>{note}</p>}
+        </div>
+        <div className="modal-f">
+          {step === 'done' ? <button className="btn gold" onClick={close}>Start playing</button> : <>
+            <button className="btn ghost" disabled={step !== 'ask'} onClick={close}>Not now</button>
+            <button className="btn gold" disabled={step !== 'ask'} onClick={go}>{step === 'sign' ? 'Sign the message in your wallet…' : step === 'phoenix' ? 'Opening your Phoenix account…' : 'Sign in'}</button>
+          </>}
+        </div>
+      </div>
     </div>
   );
 }

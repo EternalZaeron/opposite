@@ -15,7 +15,11 @@ export function Chat({ room, wallet }: { room: Room; wallet: WalletState }) {
   const lastId = useRef(0);
   const pull = useRef<() => Promise<void>>(async () => {});
 
-  useEffect(() => { setToken(wallet.pubkey ? readToken(wallet.pubkey) : null); }, [wallet.pubkey]);
+  useEffect(() => {
+    const f = () => setToken(wallet.pubkey ? readToken(wallet.pubkey) : null);
+    f(); addEventListener('arena-token', f);
+    return () => removeEventListener('arena-token', f);
+  }, [wallet.pubkey]);
   useEffect(() => {
     let live = true;
     lastId.current = 0;

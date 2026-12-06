@@ -324,3 +324,7 @@ button { cursor: pointer; }
 }
 .bet-stake { align-items: center; padding: 12px 14px 4px; }
 .bet-stake > .muted { margin-right: 4px; }
+.welcome-b { padding: 18px 22px 4px; display: grid; gap: 10px; }
+.welcome-b p { margin: 0; color: var(--muted); line-height: 1.55; max-width: 60ch; }
+.welcome-b .welcome-ok { color: var(--text); }
+.welcome-b .ferr { margin: 0; }

@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Buffer } from 'buffer';
 import { ComputeBudgetProgram, PublicKey, TransactionInstruction, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import type { WalletState } from './wallet';
-import { money, post, usePoll, type Room } from './lib';
+import { freePhoenix, money, post, usePoll, type Room } from './lib';
 
 interface ApiIx { programId: string; keys: { pubkey: string; isSigner: boolean; isWritable: boolean }[]; data: number[] }
 interface Built { instructions: ApiIx[]; blockhash: string; lastValidBlockHeight: number }
@@ -50,6 +50,13 @@ export function RealDesk({ room, wallet }: { room: Room; wallet: WalletState }) 
     } catch (e) { setMsg({ t: friendly(e), bad: true }); }
     setBusy(null);
   };
+  const [selfPay, setSelfPay] = useState(false);
+  const registerFree = async () => {
+    setBusy('free'); setMsg(null);
+    try { await freePhoenix(wallet); setMsg({ t: 'Your Phoenix account is open. Opposite paid for it.' }); setTimeout(reload, 2500); }
+    catch (e) { const t = friendly(e); setMsg({ t, bad: true }); if (/yourself/.test(t)) setSelfPay(true); }
+    setBusy(null);
+  };
   const register = async () => {
     setBusy('register'); setMsg(null);
     try {
@@ -73,8 +80,11 @@ export function RealDesk({ room, wallet }: { room: Room; wallet: WalletState }) 
       </div>
       {!a.registered ? (
         <div className="paper-ticket">
-          <p className="pnote" style={{ gridColumn: '1 / -1' }}>This wallet has no Phoenix account yet. Creating one is a single signature; Phoenix pays for it.</p>
-          <div className="paper-go"><button className="btn gold" disabled={!!busy} onClick={register}>{busy === 'register' ? 'Confirm in your wallet…' : 'Create my Phoenix account'}</button></div>
+          <p className="pnote" style={{ gridColumn: '1 / -1' }}>This wallet has no Phoenix account yet. Opposite opens it for you and pays its Solana rent: free, and nothing to sign but the sign-in message.</p>
+          <div className="paper-go">
+            <button className="btn gold" disabled={!!busy} onClick={registerFree}>{busy === 'free' ? 'Opening your account…' : 'Open my Phoenix account, free'}</button>
+            {selfPay && <button className="btn" disabled={!!busy} onClick={register}>{busy === 'register' ? 'Confirm in your wallet…' : 'Pay it myself, ~0.0084 SOL'}</button>}
+          </div>
           {msg && <p className={`pnote${msg.bad ? ' bad' : ''}`}>{msg.t}</p>}
         </div>
       ) : (
