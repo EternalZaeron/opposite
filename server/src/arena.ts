@@ -14,6 +14,9 @@
  */
 import { phoenixFills as phoenixFillsFull, phoenixAccount, phoenixMarket, phoenixHedgeIxs, phoenixCloseIxs, phoenixRegisterIxs, phoenixRegisterSend } from './phoenix.ts';
 import { rpc as mainnetRpc } from './mainnet.ts';
+import { jupBuildOrder } from './jupiter.ts';
+import { jupMarket, jupMarkets } from './jupcat.ts';
+import { geoBlocked } from './geo.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, createPublicKey, verify, scryptSync, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
@@ -189,6 +192,10 @@ CREATE TABLE IF NOT EXISTS chat_sessions (token TEXT PRIMARY KEY, wallet TEXT NO
 try { db.exec('ALTER TABLE rooms ADD COLUMN host_start INTEGER NOT NULL DEFAULT 0'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE rooms ADD COLUMN paper INTEGER NOT NULL DEFAULT 0'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE equity ADD COLUMN end_eq REAL'); } catch { /* already there */ }
+try { db.exec('ALTER TABLE rooms ADD COLUMN real_bets INTEGER NOT NULL DEFAULT 0'); } catch { /* already there */ }
+try { db.exec('ALTER TABLE picks ADD COLUMN bet_sig TEXT'); } catch { /* already there */ }
+try { db.exec('ALTER TABLE picks ADD COLUMN usd REAL'); } catch { /* already there */ }
+db.exec('CREATE TABLE IF NOT EXISTS bet_builds (sig TEXT, order_key TEXT PRIMARY KEY, room TEXT NOT NULL, wallet TEXT NOT NULL, round INTEGER NOT NULL, market TEXT NOT NULL, is_yes INTEGER NOT NULL, usd REAL NOT NULL, title TEXT, at_ms INTEGER NOT NULL)');
 db.exec(`
 CREATE TABLE IF NOT EXISTS paper_cash (room TEXT NOT NULL, wallet TEXT NOT NULL, cash REAL NOT NULL, PRIMARY KEY (room, wallet));
 CREATE TABLE IF NOT EXISTS paper_pos (room TEXT NOT NULL, wallet TEXT NOT NULL, symbol TEXT NOT NULL, size REAL NOT NULL, entry REAL NOT NULL, PRIMARY KEY (room, wallet, symbol));
@@ -198,7 +205,7 @@ CREATE TABLE IF NOT EXISTS real_orders (signature TEXT PRIMARY KEY, room TEXT NO
 CREATE INDEX IF NOT EXISTS real_orders_by ON real_orders (room, wallet);
 CREATE TABLE IF NOT EXISTS round_marks (room TEXT NOT NULL, k INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (room, k));
 `);
-interface RoomRow { paper: number; host_start: number; pda: string; id: string; creator: string; title: string; mode: number; entry: number; max_players: number; private: number; pass: string | null; start_ts: number; round_secs: number; rounds: number; end_ts: number; created_ms: number; settle_sig: string | null; results_hash: string | null }
+interface RoomRow { real_bets: number; paper: number; host_start: number; pda: string; id: string; creator: string; title: string; mode: number; entry: number; max_players: number; private: number; pass: string | null; start_ts: number; round_secs: number; rounds: number; end_ts: number; created_ms: number; settle_sig: string | null; results_hash: string | null }
 const roomRow = (pda: string) => db.prepare('SELECT * FROM rooms WHERE pda = ?').get(pda) as RoomRow | undefined;
 
 const hashPass = (p: string) => { const salt = randomBytes(12).toString('hex'); return `${salt}:${scryptSync(p, salt, 32).toString('hex')}`; };
@@ -410,7 +417,23 @@ function aliveAfter(players: string[], rounds: { scores: Score[] }[]) {
   return players.filter((p) => !out.has(p));
 }
 
+/** bets that were sent but hadn't confirmed while the player waited: record them once Solana has them (only if they landed before their round) */
+async function settleBets() {
+  const rows = db.prepare(`SELECT b.* FROM bet_builds b LEFT JOIN picks p ON p.room = b.room AND p.round = b.round AND p.wallet = b.wallet AND p.bet_sig = b.sig
+    WHERE b.sig IS NOT NULL AND p.room IS NULL AND b.at_ms > ?`).all(Date.now() - 6 * 3600_000) as any[];
+  for (const b of rows) {
+    const st: any = await mainnetRpc('getSignatureStatuses', [[b.sig], { searchTransactionHistory: true }]).catch(() => null);
+    const v = st?.value?.[0];
+    if (!v || v.err || v.confirmationStatus === 'processed') continue;
+    const row = roomRow(b.room);
+    const tx: any = await mainnetRpc('getTransaction', [b.sig, { maxSupportedTransactionVersion: 0, commitment: 'confirmed' }]).catch(() => null);
+    if (!row || !tx?.blockTime || tx.blockTime >= row.start_ts + b.round * row.round_secs) continue;
+    db.prepare('INSERT OR REPLACE INTO picks (room, round, wallet, market, is_yes, title, at_ms, bet_sig, usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(b.room, b.round, b.wallet, b.market, b.is_yes, b.title, tx.blockTime * 1000, b.sig, b.usd);
+  }
+}
+
 async function tick() {
+  await settleBets().catch((e) => console.warn('bets', (e as Error).message));
   const t = now();
   for (const w of db.prepare('SELECT * FROM rooms WHERE host_start = 1 AND settle_sig IS NULL AND start_ts > ?').all(t) as unknown as RoomRow[]) {
     try { syncStart(w, (await chainState(w.pda, 5000)).room); } catch { /* next tick */ }
@@ -548,7 +571,7 @@ async function roomView(row0: RoomRow, viewer?: string) {
   const status = !chain ? 'pending' : chain.cancelled ? 'cancelled' : chain.settled ? 'settled' : t < row.start_ts ? 'open' : (t >= chain.startTs && players.length < 2) ? 'void' : (k >= row.rounds || alive.length <= 1) ? 'ending' : 'live';
   return {
     pda: row.pda, title: row.title, mode: row.mode === 0 ? 'trading' : 'picks', entry: row.entry, maxPlayers: row.max_players, private: !!row.private,
-    startTs: row.start_ts, hostStart: !!row.host_start, paper: !!row.paper, roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
+    startTs: row.start_ts, hostStart: !!row.host_start, paper: !!row.paper, realBets: !!row.real_bets, roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
     players: entries.map((e) => ({ wallet: e.player, claimed: e.claimed, alive: alive.includes(e.player) })),
     pot: chain ? chain.entryFee * chain.players : 0, round: Math.min(k, row.rounds), roundStart: r0, roundEnd: r1,
     results: rounds, live, winners: chain?.winners ?? [], amounts: chain?.amounts ?? [], payout: chain?.payout ?? [], settleDeadline: chain?.settleDeadline ?? null,
@@ -591,6 +614,8 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
   const p = url.pathname;
   if (!p.startsWith('/api/arena')) return null;
   const method = req.method ?? 'GET';
+  // Phoenix and Jupiter are closed to some countries: real-money orders are never relayed for visitors from them
+  if (method === 'POST' && /^\/api\/arena\/(real\/(order|close|register)|bet\/order)$/.test(p) && geoBlocked(req)) return bad('Real-money trading is not available in your region. Paper rooms are.', 403);
   try {
     if (p === '/api/arena/config') return ok({ program: ARENA_PROGRAM, mint: await arenaMint(), cluster: 'devnet', resolver: (await resolverKey()).address });
     if (p === '/api/arena/rooms' && method === 'GET') {
@@ -636,6 +661,11 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const k = pickRound(row);
       const r0 = row.start_ts + k * row.round_secs, r1 = r0 + row.round_secs;
       if (k >= row.rounds) return ok({ round: k, roundStart: r0, roundEnd: r1, markets: [] });
+      if (row.real_bets) {
+        const list = [...jupMarkets()].filter((m) => m.closeTime / 1000 > Math.max(r0, now()) && m.closeTime / 1000 <= r1).slice(0, 150)
+          .map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, yes: m.yesLabel ?? 'Yes', no: m.noLabel ?? 'No', closeTime: m.closeTime, icon: m.icon, category: m.category }));
+        return ok({ round: k, roundStart: r0, roundEnd: r1, markets: list, real: true });
+      }
       const list = pmMarkets().filter((m) => m.closeTime / 1000 > Math.max(r0, now()) && m.closeTime / 1000 <= r1)
         .slice(0, 150)
         .map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, yes: m.yesLabel ?? 'Yes', no: m.noLabel ?? 'No', closeTime: m.closeTime, icon: m.icon, category: m.category }));
@@ -695,6 +725,52 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       db.prepare('INSERT OR IGNORE INTO real_orders (signature, room, wallet, round, at_ms) VALUES (?, ?, ?, ?, ?)').run(sig, row.pda, b.wallet, k, Date.now());
       liveCache.clear();
       return ok({ signature: sig });
+    }
+
+    if (p === '/api/arena/bet/order' || p === '/api/arena/bet/send') {
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
+      const row = isKey(b.room) ? roomRow(b.room) : undefined;
+      if (!row?.real_bets) return bad('No such real-bet room.', 404);
+      const { entries } = await chainState(row.pda);
+      if (!entries.some((e) => e.player === b.wallet)) return bad('Join the room first.');
+      if (!aliveAfter(entries.map((e) => e.player), roundsOf(row.pda)).includes(b.wallet)) return bad('You are out of this room.');
+      const k = pickRound(row);
+      const r0 = row.start_ts + k * row.round_secs, r1 = r0 + row.round_secs;
+      if (k >= row.rounds) return bad('No round is left to pick for.');
+      if (p === '/api/arena/bet/order') {
+        const m = jupMarket(String(b.market ?? ''));
+        if (!m) return bad('That market is not open on Jupiter.');
+        if (!(m.closeTime / 1000 > Math.max(r0, now()) && m.closeTime / 1000 <= r1)) return bad('Pick a market that ends during this round.');
+        const usd = Math.round(Number(b.usd) * 100) / 100;
+        const isYes = !!b.isYes;
+        const o = await jupBuildOrder({ owner: b.wallet, marketId: m.marketId, isYes, usd }).catch((e) => {
+          throw new Error(/insufficient/i.test((e as Error).message) ? `This wallet needs $${usd} of USDC on Solana mainnet (plus a little SOL for fees) for this bet.` : (e as Error).message);
+        });
+        if (!o.orderPubkey) return bad('Jupiter did not return an order. Try again.');
+        const title = `${m.eventTitle}${m.title && m.title !== m.eventTitle ? ` · ${m.title}` : ''} · ${isYes ? m.yesLabel ?? 'Yes' : m.noLabel ?? 'No'}`;
+        db.prepare('INSERT OR REPLACE INTO bet_builds (order_key, room, wallet, round, market, is_yes, usd, title, at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(o.orderPubkey, row.pda, b.wallet, k, m.marketId, isYes ? 1 : 0, usd, title, Date.now());
+        return ok({ transaction: o.transaction, order: o.orderPubkey, price: o.quote.buyPrice, title });
+      }
+      // send: the wallet-signed order; it counts as the pick only once it has landed
+      const build = db.prepare('SELECT * FROM bet_builds WHERE order_key = ? AND wallet = ? AND room = ?').get(String(b.order ?? ''), b.wallet, row.pda) as any;
+      if (!build || build.round !== k) return bad('That order is stale: place the bet again.');
+      const raw = Buffer.from(String(b.tx ?? ''), 'base64');
+      if (raw.length < 100 || raw.length > 1232) return bad('Bad transaction.');
+      if (feePayerOf(raw) !== b.wallet) return bad('This transaction is not from your wallet.');
+      if (!raw.includes(Buffer.from(enc.encode(address(build.order_key))))) return bad('This is not the order built for this pick.');
+      const sig = await mainnetRpc<string>('sendTransaction', [raw.toString('base64'), { encoding: 'base64', skipPreflight: false, maxRetries: 3 }]);
+      db.prepare('UPDATE bet_builds SET sig = ? WHERE order_key = ?').run(sig, build.order_key);
+      for (let i = 0; i < 30; i++) {
+        await new Promise((r) => setTimeout(r, 1500));
+        const st: any = await mainnetRpc('getSignatureStatuses', [[sig]]).catch(() => null);
+        const v = st?.value?.[0];
+        if (v?.err) return bad('The bet failed on Solana, so no pick was recorded.');
+        if (v && v.confirmationStatus !== 'processed') {
+          db.prepare('INSERT OR REPLACE INTO picks (room, round, wallet, market, is_yes, title, at_ms, bet_sig, usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(row.pda, k, b.wallet, build.market, build.is_yes, build.title, Date.now(), sig, build.usd);
+          return ok({ signature: sig, title: build.title });
+        }
+      }
+      return bad(`The bet was sent (${sig.slice(0, 8)}…) but hasn't confirmed yet. Reload in a minute: it is recorded once Solana confirms it.`);
     }
 
     if (p === '/api/arena/paper/order') {
@@ -788,6 +864,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       // 0 = the host starts it with a button; until then it waits (at most a day, then it starts by itself)
       const hostStart = Number(b.startInMins) === 0;
       const paper = mode === 0 && !!b.paper;
+      const realBets = mode === 1 && b.paper === false;
       const startTs = now() + (hostStart ? 86400 : Math.round(Number(b.startInMins) * 60));
       if (hostStart && mode === 1) return bad('Picks rooms start at a set time, so everyone can pick for round 1.');
       if (String(b.payout) === 'even' && maxPlayers > 14) return bad('An even split pays at most 14 players: pick a payout table for bigger rooms.');
@@ -811,8 +888,8 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
         [r.address, AccountRole.WRITABLE_SIGNER], [address(b.wallet), AccountRole.READONLY_SIGNER], [mint, AccountRole.READONLY], [roomA, AccountRole.WRITABLE],
         [await vaultPda(roomA), AccountRole.WRITABLE], [TOKEN, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY],
       ], u8s(disc('create_room'), args))]);
-      db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms, host_start, paper)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(roomA, id.toString(), b.wallet, title, mode, entry, maxPlayers, pass ? 1 : 0, pass ? hashPass(pass) : null, startTs, roundSecs, rounds, endTs, Date.now(), hostStart ? 1 : 0, paper ? 1 : 0);
+      db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms, host_start, paper, real_bets)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(roomA, id.toString(), b.wallet, title, mode, entry, maxPlayers, pass ? 1 : 0, pass ? hashPass(pass) : null, startTs, roundSecs, rounds, endTs, Date.now(), hostStart ? 1 : 0, paper ? 1 : 0, realBets ? 1 : 0);
       return ok({ tx, room: roomA });
     }
 
@@ -866,6 +943,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
     if (p === '/api/arena/pick') {
       const row = isKey(b.room) ? roomRow(b.room) : undefined;
       if (!row || row.mode !== 1) return bad('No such picks room.', 404);
+      if (row.real_bets) return bad('In this room a pick is a real bet: place it from the room.');
       if (!isKey(b.wallet)) return bad('Connect a wallet first.');
       const { entries } = await chainState(row.pda);
       if (!entries.some((e) => e.player === b.wallet)) return bad('Join the room first.');

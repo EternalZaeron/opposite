@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
+import { VersionedTransaction } from '@solana/web3.js';
 import type { WalletState } from './wallet';
-import { clock, explorer, len, money, payoutShares, place, post, short, signAndSend, signText, startLabel, usePoll, useNow, type Room, type Score } from './lib';
+import { clock, explorer, len, money, payoutShares, place, post, short, signAndSend, signText, startLabel, toB64, usePoll, useNow, type Room, type Score } from './lib';
 import { Lock, STATE } from './Lobby';
 import { Chat } from './Chat';
 import { PaperDesk } from './Paper';
@@ -23,7 +24,7 @@ export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) 
         <a href="#/" className="back">Lobby</a>
         <div className="room-h">
           <div>
-            <div className="peek-game">{r.mode === 'trading' ? (r.paper ? 'Paper perps · Phoenix prices' : 'Perps trading · Phoenix') : 'Polymarket picks'}{r.private && <> · <Lock /> password</>}</div>
+            <div className="peek-game">{r.mode === 'trading' ? (r.paper ? 'Paper perps · Phoenix prices' : 'Perps trading · Phoenix') : r.realBets ? 'Polymarket picks · real bets via Jupiter' : 'Polymarket picks'}{r.private && <> · <Lock /> password</>}</div>
             <h1>{r.title}</h1>
           </div>
           {clockFor ? (
@@ -201,11 +202,25 @@ function Picker({ wallet, room, onPicked, now }: { wallet: WalletState; room: Ro
   const [d] = usePoll<{ round: number; roundStart: number; markets: PickMarket[] }>(`/api/arena/markets/${room.pda}`, 20_000);
   const [q, setQ] = useState('');
   const [busy, setBusy] = useState(false);
+  const [stake, setStake] = useState(5);
   const [err, setErr] = useState<string | null>(null);
   if (!d || d.roundStart - now <= 0 || d.round >= room.rounds) return null;
   const list = d.markets.filter((m) => !q || `${m.event} ${m.title}`.toLowerCase().includes(q.toLowerCase())).slice(0, 40);
   const pick = async (m: PickMarket, isYes: boolean) => {
     setBusy(true); setErr(null);
+    if (room.realBets) {
+      try {
+        const p = wallet.provider() as any;
+        if (!p?.signTransaction) throw new Error('This wallet cannot sign transactions. Use Phantom, Solflare or Backpack.');
+        const o = await post<{ transaction: string; order: string; price: number | null }>('/api/arena/bet/order', { room: room.pda, wallet: wallet.pubkey, market: m.marketId, isYes, usd: stake });
+        const tx = VersionedTransaction.deserialize(Uint8Array.from(atob(o.transaction), (c) => c.charCodeAt(0)));
+        const signed = (await p.signTransaction(tx)) as VersionedTransaction;
+        await post('/api/arena/bet/send', { room: room.pda, wallet: wallet.pubkey, order: o.order, tx: toB64(signed.serialize()) });
+        onPicked();
+      } catch (e) { const msg = (e as Error).message; setErr(/reject|cancel|denied/i.test(msg) ? 'You cancelled it in your wallet.' : msg); }
+      setBusy(false);
+      return;
+    }
     try {
       const signature = await signText(wallet, `Arena pick\nroom: ${room.pda}\nround: ${d.round + 1}\nmarket: ${m.marketId}\nside: ${isYes ? 'YES' : 'NO'}`);
       await post('/api/arena/pick', { room: room.pda, wallet: wallet.pubkey, market: m.marketId, isYes, signature });
@@ -216,9 +231,10 @@ function Picker({ wallet, room, onPicked, now }: { wallet: WalletState; room: Ro
   return (
     <div className="panel picker">
       <div className="panel-h"><b>Your pick for round {d.round + 1}</b><span className="muted">locks in <span className="num">{clock(d.roundStart - now)}</span></span><span className="grow" /><input placeholder="Search markets" value={q} onChange={(e) => setQ(e.target.value)} /></div>
-      {room.myPick && <p className="pnote">Picked: <b>{room.myPick.title}</b>. You can change it until the round starts.</p>}
+      {room.realBets && <div className="paper-sizes bet-stake"><span className="muted">Stake, USDC via Jupiter</span>{[5, 10, 25, 50].map((v) => <button key={v} className={`chip${stake === v ? ' on' : ''}`} onClick={() => setStake(v)}>${v}</button>)}</div>}
+      {room.myPick && <p className="pnote">{room.realBets ? 'Your bet' : 'Picked'}: <b>{room.myPick.title}</b>. {room.realBets ? 'A new bet before the round starts replaces it as your pick; the old one stays yours on Jupiter.' : 'You can change it until the round starts.'}</p>}
       {err && <p className="ferr">{err}</p>}
-      {d.markets.length === 0 ? <p className="pnote">No Polymarket market ends inside this round.</p> : (
+      {d.markets.length === 0 ? <p className="pnote">{room.realBets ? 'No Polymarket market on Jupiter ends inside this round.' : 'No Polymarket market ends inside this round.'}</p> : (
         <div className="mkts">
           {list.map((m) => (
             <div key={m.marketId} className="mkt">

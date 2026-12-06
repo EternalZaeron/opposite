@@ -5,6 +5,7 @@ import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { arenaRoute, startArena } from './arena.ts';
 import { startSources } from './sources.ts';
+import { startJupCatalog } from './jupcat.ts';
 
 const PORT = Number(process.env.PORT ?? 8790);
 const WEB = fileURLToPath(new URL('../../web/dist/', import.meta.url));
@@ -43,3 +44,4 @@ createServer(async (req, res) => {
 
 startSources();
 startArena();
+if (process.env.JUP_API_KEY) startJupCatalog().catch((e) => console.warn('jupiter catalogue', (e as Error).message));

@@ -8,7 +8,7 @@ type Show = 'upcoming' | 'running' | 'finished';
 export const STATE: Record<Room['status'], string> = {
   open: 'Registering', live: 'Running', ending: 'Paying out', settled: 'Finished', cancelled: 'Cancelled', void: 'Did not start', pending: 'Starting',
 };
-export const gameName = (m: Room['mode'], paper = false) => (m === 'trading' ? (paper ? 'Paper perps' : 'Perps') : 'Picks');
+export const gameName = (m: Room['mode'], paper = false, realBets = false) => (m === 'trading' ? (paper ? 'Paper perps' : 'Perps') : realBets ? 'Real picks' : 'Picks');
 
 export function Lobby({ wallet }: { wallet: WalletState }) {
   const [data, reload] = usePoll<{ rooms: Room[] }>('/api/arena/rooms', 15_000);
@@ -102,7 +102,7 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
               <button key={r.pda} id={`row-${r.pda}`} className={`grow-r${picked?.pda === r.pda ? ' sel' : ''}`} onClick={() => setSel(r.pda)} onDoubleClick={() => (location.hash = `#/room/${r.pda}`)}>
                 <span className="num">{r.status === 'open' && r.hostStart ? <span className="muted">Host starts</span> : r.status === 'open' ? startLabel(r.startTs) : r.status === 'live' ? <span className="live">Live</span> : startLabel(r.startTs)}</span>
                 <span className="g-name">{r.private && <Lock />}{r.title}{me && <span className="you">in</span>}</span>
-                <span className="muted">{gameName(r.mode, r.paper)} · {r.rounds}×{len(r.roundSecs)}</span>
+                <span className="muted">{gameName(r.mode, r.paper, r.realBets)} · {r.rounds}×{len(r.roundSecs)}</span>
                 <span className="r num">{money(r.entry)}</span>
                 <span className="r num prize">{money(r.pot)}</span>
                 <span className="r num">{r.status === 'open' ? `${r.players.length}/${r.maxPlayers}` : `${alive}/${r.players.length}`}</span>
@@ -190,11 +190,11 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
               <button className={f.mode === 'picks' ? 'on' : ''} onClick={() => setF({ ...f, mode: 'picks', startInMins: f.startInMins === 0 ? 15 : f.startInMins })}>Polymarket picks</button>
             </div>
           </div>
-          {f.mode === 'trading' && (
+          {(
             <div className="fl span2"><span>Money</span>
               <div className="seg">
-                <button className={f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: true })}>Paper: virtual $10,000 each</button>
-                <button className={!f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: false })}>Real: Phoenix perps, your own USDC</button>
+                <button className={f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: true })}>{f.mode === 'trading' ? 'Paper: virtual $10,000 each' : 'Free picks: no stake'}</button>
+                <button className={!f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: false })}>{f.mode === 'trading' ? 'Real: Phoenix perps, your own USDC' : 'Real bets: USDC via Jupiter'}</button>
               </div>
             </div>
           )}
@@ -213,7 +213,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
         <p className="fnote">
           {f.mode === 'trading'
             ? f.paper ? 'Everyone gets a virtual $10,000 and trades perps here at Phoenix live prices, up to 10×. Each round, players are ranked by the change in their equity over that round. No trade in a round means out. The bottom half is out. Only the buy-in is real money.' : 'Real money: players trade Phoenix perps from the room with their own USDC, and only orders placed in the room count. Each round, players are ranked by the result of those orders over exactly that round, closed and open, less fees, against the most their Phoenix account held. No trade in a round means out. The bottom half is out.'
-            : 'Before each round, every player picks a side of a Polymarket market that ends inside it. A wrong pick or no pick means out. If everyone misses, everyone stays.'}
+            : f.paper ? 'Before each round, every player picks a side of a Polymarket market that ends inside it. A pick is free: only the buy-in is money. A wrong pick or no pick means out. If everyone misses, everyone stays.' : 'Real bets: before each round, every player buys a side of a Polymarket market that ends inside it, with their own USDC through Jupiter (from $5). The bet only counts once it has landed on Solana, and you keep what it pays. A wrong pick or no pick means out. If everyone misses, everyone stays.'}
           {' '}With every seat taken the prize pool is <b className="num">{money(pool)}</b>.
         </p>
         {(problem || err) && <p className="ferr">{problem ?? err}</p>}

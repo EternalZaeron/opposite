@@ -322,3 +322,5 @@ button { cursor: pointer; }
   .hide-n { display: none; }
   .paper .panel-h > .muted { flex-basis: 100%; order: 3; }
 }
+.bet-stake { align-items: center; padding: 12px 14px 4px; }
+.bet-stake > .muted { margin-right: 4px; }
