@@ -33,6 +33,7 @@ export function RealDesk({ room, wallet }: { room: Room; wallet: WalletState }) 
   const [lev, setLev] = useState(5);
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ t: string; sig?: string; bad?: boolean } | null>(null);
+  const [selfPay, setSelfPay] = useState(false);
   if (!a) return err ? <div className="panel paper"><div className="panel-h"><b>Phoenix desk</b><span className="muted">{err}</span></div></div> : null;
   const markets = a.markets.slice().sort((x, y) => (FIRST.indexOf(y.symbol) + 1 || -1) - (FIRST.indexOf(x.symbol) + 1 || -1) || x.symbol.localeCompare(y.symbol));
   const mark = a.markets.find((m) => m.symbol === symbol)?.mark;
@@ -50,7 +51,6 @@ export function RealDesk({ room, wallet }: { room: Room; wallet: WalletState }) 
     } catch (e) { setMsg({ t: friendly(e), bad: true }); }
     setBusy(null);
   };
-  const [selfPay, setSelfPay] = useState(false);
   const registerFree = async () => {
     setBusy('free'); setMsg(null);
     try { await freePhoenix(wallet); setMsg({ t: 'Your Phoenix account is open. Opposite paid for it.' }); setTimeout(reload, 2500); }
