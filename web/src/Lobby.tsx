@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { WalletState } from './wallet';
+import type { DeskMarket } from './Desk';
 import { clock, len, money, PAYOUTS, payoutShares, place, short, signAndSend, startLabel, usePoll, useNow, type Room } from './lib';
 
 type Filter = 'all' | 'trading' | 'picks';
@@ -163,7 +164,9 @@ function Peek({ r, wallet, now }: { r: Room; wallet: WalletState; now: number })
 }
 
 function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose: () => void; onDone: (pda: string) => void }) {
-  const [f, setF] = useState({ title: '', mode: 'trading' as 'trading' | 'picks', entry: 10, maxPlayers: 9, roundMins: 30, rounds: 3, startInMins: 15, password: '', payout: 'top3', paper: true });
+  const [f, setF] = useState({ title: '', mode: 'trading' as 'trading' | 'picks', entry: 10, maxPlayers: 9, roundMins: 30, rounds: 3, startInMins: 15, password: '', payout: 'top3', paper: true, anyMarket: true, markets: [] as string[] });
+  const [mq, setMq] = useState('');
+  const [dm] = usePoll<{ markets: DeskMarket[] }>(f.mode === 'trading' ? '/api/arena/desk/markets' : null, 60_000);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const lengths = f.mode === 'trading' ? [15, 30, 60, 240, 1440] : [60, 240, 720, 1440, 4320];
@@ -177,7 +180,10 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
     : !(f.rounds >= 1 && f.rounds <= 10) ? 'A room has 1 to 10 rounds.'
     : f.password && f.password.length < 4 ? 'A password needs at least 4 characters.'
     : f.payout === 'even' && f.maxPlayers > 14 ? 'An even split pays at most 14 players: pick a payout table for bigger rooms.'
+    : f.mode === 'trading' && !f.anyMarket && !f.markets.length ? 'Pick at least one market, or allow any.'
     : null;
+  const toggle = (s: string) => setF({ ...f, markets: f.markets.includes(s) ? f.markets.filter((x) => x !== s) : f.markets.length >= 30 ? f.markets : [...f.markets, s] });
+  const mlist = (dm?.markets ?? []).filter((m) => !mq || `${m.symbol} ${m.name}`.toLowerCase().includes(mq.toLowerCase()));
   return (
     <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="modal" role="dialog" aria-label="Create a room">
@@ -196,6 +202,25 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
                 <button className={f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: true })}>{f.mode === 'trading' ? 'Paper: virtual $10,000 each' : 'Free picks: no stake'}</button>
                 <button className={!f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: false })}>{f.mode === 'trading' ? 'Real: Phoenix perps, your own USDC' : 'Real bets: USDC via Jupiter'}</button>
               </div>
+            </div>
+          )}
+          {f.mode === 'trading' && (
+            <div className="fl span2"><span>Markets</span>
+              <div className="seg">
+                <button className={f.anyMarket ? 'on' : ''} onClick={() => setF({ ...f, anyMarket: true })}>Any Phoenix market</button>
+                <button className={!f.anyMarket ? 'on' : ''} onClick={() => setF({ ...f, anyMarket: false, markets: f.markets.length ? f.markets : ['SOL'] })}>Only the ones I pick</button>
+              </div>
+              {!f.anyMarket && (
+                <div className="mpick">
+                  <div className="mpick-h">
+                    <input placeholder="Search: SOL, BTC, gold, Tesla…" value={mq} onChange={(e) => setMq(e.target.value)} />
+                    <span className="faint">{f.markets.length === 1 ? `${f.markets[0]} only` : `${f.markets.length} markets`}</span>
+                  </div>
+                  <div className="mpick-l">
+                    {mlist.slice(0, 48).map((m) => <button key={m.symbol} className={`chip${f.markets.includes(m.symbol) ? ' on' : ''}`} title={m.name} onClick={() => toggle(m.symbol)}>{m.symbol}</button>)}
+                  </div>
+                </div>
+              )}
             </div>
           )}
           <label className="fl"><span>Buy-in, $</span><input className="num" type="number" min={1} max={1000} value={f.entry} onChange={num('entry')} /></label>
@@ -222,7 +247,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
           <button className="btn gold" disabled={busy || !wallet.pubkey || !!problem} onClick={async () => {
             setBusy(true); setErr(null);
             try {
-              const r = await signAndSend(wallet, '/api/arena/create', f);
+              const r = await signAndSend(wallet, '/api/arena/create', { ...f, markets: f.mode === 'trading' && !f.anyMarket ? f.markets : undefined });
               // the creator plays too: a second signature pays their own buy-in
               await signAndSend(wallet, '/api/arena/join', { room: r.room, password: f.password }).catch(() => {});
               onDone(r.room!);

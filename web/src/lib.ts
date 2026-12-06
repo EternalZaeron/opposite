@@ -6,7 +6,7 @@ export interface Score { wallet: string; out: boolean; why?: string; pnl?: numbe
 export type Status = 'open' | 'live' | 'ending' | 'settled' | 'cancelled' | 'void' | 'pending';
 export interface Room {
   pda: string; title: string; mode: 'trading' | 'picks'; entry: number; maxPlayers: number; private: boolean;
-  startTs: number; hostStart: boolean; paper: boolean; realBets: boolean; roundSecs: number; rounds: number; endTs: number; creator: string; status: Status;
+  startTs: number; hostStart: boolean; paper: boolean; realBets: boolean; markets: string[] | null; roundSecs: number; rounds: number; endTs: number; creator: string; status: Status;
   players: { wallet: string; claimed: boolean; alive: boolean; bot?: boolean }[]; pot: number; round: number; roundStart: number; roundEnd: number;
   results: { round: number; scores: Score[] }[]; live: Score[] | null; winners: string[]; amounts: number[]; payout: number[];
   settleDeadline: number | null; settleSig: string | null; resultsHash: string | null; myPick: { market: string; isYes: boolean; title: string } | null;

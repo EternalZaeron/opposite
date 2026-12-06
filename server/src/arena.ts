@@ -194,6 +194,8 @@ try { db.exec('ALTER TABLE rooms ADD COLUMN host_start INTEGER NOT NULL DEFAULT 
 try { db.exec('ALTER TABLE rooms ADD COLUMN paper INTEGER NOT NULL DEFAULT 0'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE equity ADD COLUMN end_eq REAL'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE rooms ADD COLUMN real_bets INTEGER NOT NULL DEFAULT 0'); } catch { /* already there */ }
+try { db.exec('ALTER TABLE rooms ADD COLUMN markets TEXT'); } catch { /* already there */ }
+try { db.exec('ALTER TABLE paper_pos ADD COLUMN lev REAL NOT NULL DEFAULT 10'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE picks ADD COLUMN bet_sig TEXT'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE picks ADD COLUMN usd REAL'); } catch { /* already there */ }
 db.exec('CREATE TABLE IF NOT EXISTS bots (room TEXT NOT NULL, wallet TEXT NOT NULL, PRIMARY KEY (room, wallet))');
@@ -208,7 +210,7 @@ CREATE TABLE IF NOT EXISTS real_orders (signature TEXT PRIMARY KEY, room TEXT NO
 CREATE INDEX IF NOT EXISTS real_orders_by ON real_orders (room, wallet);
 CREATE TABLE IF NOT EXISTS round_marks (room TEXT NOT NULL, k INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (room, k));
 `);
-interface RoomRow { real_bets: number; paper: number; host_start: number; pda: string; id: string; creator: string; title: string; mode: number; entry: number; max_players: number; private: number; pass: string | null; start_ts: number; round_secs: number; rounds: number; end_ts: number; created_ms: number; settle_sig: string | null; results_hash: string | null }
+interface RoomRow { markets: string | null; real_bets: number; paper: number; host_start: number; pda: string; id: string; creator: string; title: string; mode: number; entry: number; max_players: number; private: number; pass: string | null; start_ts: number; round_secs: number; rounds: number; end_ts: number; created_ms: number; settle_sig: string | null; results_hash: string | null }
 const roomRow = (pda: string) => db.prepare('SELECT * FROM rooms WHERE pda = ?').get(pda) as RoomRow | undefined;
 
 const hashPass = (p: string) => { const salt = randomBytes(12).toString('hex'); return `${salt}:${scryptSync(p, salt, 32).toString('hex')}`; };
@@ -345,15 +347,57 @@ export async function paperMarks() {
   marks = { at: Date.now(), m };
   return m;
 }
+/** every Phoenix market a room can trade: name, kind, logo, top leverage, price and day change */
+export interface DeskMarket { symbol: string; name: string; kind: string; logo: string | null; maxLev: number; mark: number; prev: number; vol: number; funding: number }
+let deskCache = { at: 0, list: [] as DeskMarket[] };
+let deskMeta = { at: 0, m: new Map<string, { name: string; kind: string; logo: string | null; maxLev: number }>() };
+export async function deskMarkets(): Promise<DeskMarket[]> {
+  if (Date.now() - deskCache.at < 5000) return deskCache.list;
+  if (Date.now() - deskMeta.at > 10 * 60_000) {
+    const r = await fetch(`${PHX}/exchange/markets`, { signal: AbortSignal.timeout(8000) });
+    if (r.ok) {
+      const m = new Map<string, { name: string; kind: string; logo: string | null; maxLev: number }>();
+      for (const x of (await r.json()) as any[]) if (x.marketStatus === 'active') m.set(String(x.symbol), { name: x.metadata?.name ?? x.symbol, kind: x.metadata?.assetClass ?? 'crypto', logo: x.metadata?.logoUri ?? null, maxLev: Number(x.leverageTiers?.[0]?.maxLeverage ?? 10) });
+      deskMeta = { at: Date.now(), m };
+    }
+  }
+  const r = await fetch(`${PHX}/v1/markets/stats/latest`, { signal: AbortSignal.timeout(8000) });
+  if (!r.ok) { if (deskCache.list.length) return deskCache.list; throw new Error('Phoenix prices are unavailable right now.'); }
+  const list: DeskMarket[] = [];
+  for (const x of ((await r.json()) as any).markets ?? []) {
+    const meta = deskMeta.m.get(String(x.symbol));
+    if (!meta || !(Number(x.mark_price) > 0) || !(Number(x.day_volume_usd) > 0)) continue;
+    list.push({ symbol: String(x.symbol), ...meta, mark: Number(x.mark_price), prev: Number(x.prev_day_mark_price) || Number(x.mark_price), vol: Number(x.day_volume_usd), funding: Number(x.current_funding_rate) || 0 });
+  }
+  list.sort((a, b) => b.vol - a.vol);
+  deskCache = { at: Date.now(), list };
+  return list;
+}
+const candleCache = new Map<string, { at: number; d: unknown }>();
+async function candles(symbol: string, tf: string) {
+  const key = symbol + tf, hit = candleCache.get(key);
+  if (hit && Date.now() - hit.at < 4000) return hit.d;
+  const r = await fetch(`${PHX}/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${tf}&limit=300`, { signal: AbortSignal.timeout(8000) }).catch(() => null);
+  if (!r?.ok) { if (hit) return hit.d; throw new Error('Phoenix chart is unavailable right now.'); }
+  const d = ((await r.json()) as any[]).map((c) => ({ t: Math.floor(Number(c.time) / 1000), o: Number(c.markOpen), h: Number(c.markHigh), l: Number(c.markLow), c: Number(c.markClose), v: Number(c.volumeQuote) || 0 }));
+  if (candleCache.size > 400) candleCache.clear();
+  candleCache.set(key, { at: Date.now(), d });
+  return d;
+}
+/** the room's markets: null = any Phoenix market */
+const roomMarkets = (row: RoomRow): string[] | null => (row.markets ? JSON.parse(row.markets) : null);
+const allowed = (row: RoomRow, symbol: string) => { const l = roomMarkets(row); return !l || l.includes(symbol); };
+
 function paperBook(room: string, wallet: string, m: Map<string, number>) {
   const cash = (db.prepare('SELECT cash FROM paper_cash WHERE room = ? AND wallet = ?').get(room, wallet) as { cash: number } | undefined)?.cash ?? PAPER_START;
-  const pos = (db.prepare('SELECT symbol, size, entry FROM paper_pos WHERE room = ? AND wallet = ?').all(room, wallet) as { symbol: string; size: number; entry: number }[])
-    .map((p) => { const mark = m.get(p.symbol) ?? p.entry; return { ...p, mark, pnl: p.size * (mark - p.entry), notional: Math.abs(p.size) * mark }; });
+  const pos = (db.prepare('SELECT symbol, size, entry, lev FROM paper_pos WHERE room = ? AND wallet = ?').all(room, wallet) as { symbol: string; size: number; entry: number; lev: number }[])
+    .map((p) => { const mark = m.get(p.symbol) ?? p.entry; return { ...p, mark, pnl: p.size * (mark - p.entry), notional: Math.abs(p.size) * mark, margin: (Math.abs(p.size) * mark) / p.lev }; });
   const equity = cash + pos.reduce((t, p) => t + p.pnl, 0);
-  return { cash, pos, equity, exposure: pos.reduce((t, p) => t + p.notional, 0) };
+  const used = pos.reduce((t, p) => t + p.margin, 0);
+  return { cash, pos, equity, exposure: pos.reduce((t, p) => t + p.notional, 0), used, free: equity - used };
 }
 /** fill a market order at the mark; `usd` is the notional, signed by side. Closing part or all of a position realises its PnL */
-function paperFill(room: string, wallet: string, round: number, symbol: string, delta: number, price: number) {
+function paperFill(room: string, wallet: string, round: number, symbol: string, delta: number, price: number, lev = 10) {
   const book = db.prepare('SELECT size, entry FROM paper_pos WHERE room = ? AND wallet = ? AND symbol = ?').get(room, wallet, symbol) as { size: number; entry: number } | undefined;
   let cash = (db.prepare('SELECT cash FROM paper_cash WHERE room = ? AND wallet = ?').get(room, wallet) as { cash: number } | undefined)?.cash ?? PAPER_START;
   const fee = Math.abs(delta) * price * PAPER_FEE;
@@ -367,7 +411,7 @@ function paperFill(room: string, wallet: string, round: number, symbol: string, 
   } else entry = size0 === 0 ? price : (size0 * entry0 + delta * price) / size;
   db.prepare('INSERT INTO paper_cash (room, wallet, cash) VALUES (?, ?, ?) ON CONFLICT (room, wallet) DO UPDATE SET cash = excluded.cash').run(room, wallet, cash);
   if (Math.abs(size * price) < 0.01) db.prepare('DELETE FROM paper_pos WHERE room = ? AND wallet = ? AND symbol = ?').run(room, wallet, symbol);
-  else db.prepare('INSERT INTO paper_pos (room, wallet, symbol, size, entry) VALUES (?, ?, ?, ?, ?) ON CONFLICT (room, wallet, symbol) DO UPDATE SET size = excluded.size, entry = excluded.entry').run(room, wallet, symbol, size, entry);
+  else db.prepare('INSERT INTO paper_pos (room, wallet, symbol, size, entry, lev) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (room, wallet, symbol) DO UPDATE SET size = excluded.size, entry = excluded.entry, lev = excluded.lev').run(room, wallet, symbol, size, entry, lev);
   db.prepare('INSERT INTO paper_fills (room, wallet, round, symbol, size, price, fee, at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(room, wallet, round, symbol, delta, price, fee, Date.now());
 }
 /** equity at each round's start and end, taken by the clock (every few seconds) so a round is judged on exactly its own time */
@@ -539,6 +583,7 @@ const u32 = (n: number) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); retu
 
 let started = false;
 export function startArena() {
+  deskMarkets().catch(() => {}); // warm: the first desk shouldn't wait on Phoenix's market list
   if (started || !existsSync(DIR + 'resolver.json')) return;
   started = true;
   arenaMint().catch((e) => console.warn('arena mint', (e as Error).message));
@@ -574,7 +619,7 @@ async function roomView(row0: RoomRow, viewer?: string) {
   const status = !chain ? 'pending' : chain.cancelled ? 'cancelled' : chain.settled ? 'settled' : t < row.start_ts ? 'open' : (t >= chain.startTs && players.length < 2) ? 'void' : (k >= row.rounds || alive.length <= 1) ? 'ending' : 'live';
   return {
     pda: row.pda, title: row.title, mode: row.mode === 0 ? 'trading' : 'picks', entry: row.entry, maxPlayers: row.max_players, private: !!row.private,
-    startTs: row.start_ts, hostStart: !!row.host_start, paper: !!row.paper, realBets: !!row.real_bets, roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
+    startTs: row.start_ts, hostStart: !!row.host_start, paper: !!row.paper, realBets: !!row.real_bets, markets: roomMarkets(row), roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
     players: entries.map((e) => ({ wallet: e.player, claimed: e.claimed, alive: alive.includes(e.player), ...(db.prepare('SELECT 1 FROM bots WHERE room = ? AND wallet = ?').get(row.pda, e.player) ? { bot: true } : {}) })),
     pot: chain ? chain.entryFee * chain.players : 0, round: Math.min(k, row.rounds), roundStart: r0, roundEnd: r1,
     results: rounds, live, winners: chain?.winners ?? [], amounts: chain?.amounts ?? [], payout: chain?.payout ?? [], settleDeadline: chain?.settleDeadline ?? null,
@@ -634,6 +679,12 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       return ok(await roomView(row, isKey(viewer) ? viewer : undefined));
     }
     // ---- real perps: orders are built here, signed in the player's wallet, and sent by us, so we know which trades are Opposite's ----
+    if (p === '/api/arena/desk/markets') return ok({ markets: await deskMarkets() });
+    if (p === '/api/arena/candles') {
+      const symbol = String(url.searchParams.get('symbol') ?? ''), tf = String(url.searchParams.get('tf') ?? '15m');
+      if (!/^[A-Za-z0-9]{1,16}$/.test(symbol) || !['1m', '5m', '15m', '1h', '4h', '1d'].includes(tf)) return bad('Bad chart request.');
+      return ok({ symbol, tf, candles: await candles(symbol, tf) });
+    }
     if (p === '/api/arena/sponsor') {
       if (process.env.SPONSOR !== '1') return ok({ enabled: false });
       const { sponsorKey } = await import('./sponsor.ts');
@@ -718,6 +769,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
         const symbol = String(b.symbol ?? '');
         const mark = (await paperMarks()).get(symbol);
         if (!mark) return bad('Unknown market.');
+        if (!allowed(row, symbol)) return bad(`${symbol} is not traded in this room.`);
         const usd = Number(b.usd), lev = Math.round(Number(b.leverage));
         if (!(usd >= 5 && usd <= 100_000)) return bad('Order size is $5 to $100,000.');
         const acct = await phoenixAccount(b.wallet);
@@ -827,7 +879,11 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const symbol = String(b.symbol ?? '');
       const price = m.get(symbol);
       if (!price) return bad('Unknown market.');
+      if (!b.close && !allowed(row, symbol)) return bad(`${symbol} is not traded in this room.`);
       const book = paperBook(row.pda, sess.wallet, m);
+      const maxLev = (await deskMarkets()).find((x) => x.symbol === symbol)?.maxLev ?? 10;
+      const lev = b.close ? (book.pos.find((x) => x.symbol === symbol)?.lev ?? 10) : Math.round(Number(b.leverage ?? 10));
+      if (!(lev >= 1 && lev <= maxLev)) return bad(`Leverage on ${symbol} is 1× to ${maxLev}×.`);
       const held = book.pos.find((x) => x.symbol === symbol);
       let delta: number;
       if (b.close) { if (!held) return bad('No position in ' + symbol + '.'); delta = -held.size; }
@@ -835,12 +891,13 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
         const usd = Number(b.usd);
         if (!(usd >= 10 && usd <= 1_000_000)) return bad('Order size is $10 or more.');
         delta = (b.side === 'sell' ? -usd : usd) / price;
-        const after = book.exposure - (held?.notional ?? 0) + Math.abs(((held?.size ?? 0) + delta) * price);
-        if (after > Math.max(0, book.equity) * PAPER_LEVERAGE && after > book.exposure) return bad(`That's over ${PAPER_LEVERAGE}× your equity. Reduce the size.`);
+        // margin: every position holds notional / its leverage; growing one must fit in the equity
+        const usedAfter = book.used - (held?.margin ?? 0) + Math.abs(((held?.size ?? 0) + delta) * price) / lev;
+        if (usedAfter > Math.max(0, book.equity) && usedAfter > book.used) return bad(`Not enough margin: this needs $${(usd / lev).toFixed(0)} and $${Math.max(0, book.free).toFixed(0)} is free. Lower the size or raise the leverage.`);
       }
       // the round's opening equity, if the clock snapshot hasn't caught it yet
       db.prepare('INSERT INTO equity (room, round, wallet, start, peak) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING').run(row.pda, k, sess.wallet, book.equity, PAPER_START);
-      paperFill(row.pda, sess.wallet, k, symbol, delta, price);
+      paperFill(row.pda, sess.wallet, k, symbol, delta, price, lev);
       liveCache.clear();
       return ok({ price, ...paperBook(row.pda, sess.wallet, m) });
     }
@@ -902,6 +959,13 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const hostStart = Number(b.startInMins) === 0;
       const paper = mode === 0 && !!b.paper;
       const realBets = mode === 1 && b.paper === false;
+      let marketsJson: string | null = null;
+      if (mode === 0 && Array.isArray(b.markets) && b.markets.length) {
+        const known = new Set((await deskMarkets()).map((x) => x.symbol));
+        const list = [...new Set((b.markets as unknown[]).map(String))].filter((x) => known.has(x));
+        if (!list.length || list.length > 30) return bad('Pick 1 to 30 markets, or allow any.');
+        marketsJson = JSON.stringify(list);
+      }
       const startTs = now() + (hostStart ? 86400 : Math.round(Number(b.startInMins) * 60));
       if (hostStart && mode === 1) return bad('Picks rooms start at a set time, so everyone can pick for round 1.');
       if (String(b.payout) === 'even' && maxPlayers > 14) return bad('An even split pays at most 14 players: pick a payout table for bigger rooms.');
@@ -925,8 +989,8 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
         [r.address, AccountRole.WRITABLE_SIGNER], [address(b.wallet), AccountRole.READONLY_SIGNER], [mint, AccountRole.READONLY], [roomA, AccountRole.WRITABLE],
         [await vaultPda(roomA), AccountRole.WRITABLE], [TOKEN, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY],
       ], u8s(disc('create_room'), args))]);
-      db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms, host_start, paper, real_bets)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(roomA, id.toString(), b.wallet, title, mode, entry, maxPlayers, pass ? 1 : 0, pass ? hashPass(pass) : null, startTs, roundSecs, rounds, endTs, Date.now(), hostStart ? 1 : 0, paper ? 1 : 0, realBets ? 1 : 0);
+      db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms, host_start, paper, real_bets, markets)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(roomA, id.toString(), b.wallet, title, mode, entry, maxPlayers, pass ? 1 : 0, pass ? hashPass(pass) : null, startTs, roundSecs, rounds, endTs, Date.now(), hostStart ? 1 : 0, paper ? 1 : 0, realBets ? 1 : 0, marketsJson);
       return ok({ tx, room: roomA });
     }
 

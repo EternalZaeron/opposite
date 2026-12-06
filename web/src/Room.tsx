@@ -4,8 +4,7 @@ import type { WalletState } from './wallet';
 import { clock, explorer, len, money, payoutShares, place, post, short, signAndSend, signText, startLabel, toB64, usePoll, useNow, type Room, type Score } from './lib';
 import { Lock, STATE } from './Lobby';
 import { Chat } from './Chat';
-import { PaperDesk } from './Paper';
-import { RealDesk } from './Real';
+import { Desk } from './Desk';
 
 type Tab = 'standings' | 'payouts' | 'structure' | 'chat';
 
@@ -24,7 +23,7 @@ export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) 
         <a href="#/" className="back">Lobby</a>
         <div className="room-h">
           <div>
-            <div className="peek-game">{r.mode === 'trading' ? (r.paper ? 'Paper perps · Phoenix prices' : 'Perps trading · Phoenix') : r.realBets ? 'Polymarket picks · real bets via Jupiter' : 'Polymarket picks'}{r.private && <> · <Lock /> password</>}</div>
+            <div className="peek-game">{r.mode === 'trading' ? `${r.paper ? 'Paper perps' : 'Real perps'} · ${!r.markets ? 'any Phoenix market' : r.markets.length === 1 ? `${r.markets[0]} only` : r.markets.join(', ')}` : r.realBets ? 'Polymarket picks · real bets via Jupiter' : 'Polymarket picks'}{r.private && <> · <Lock /> password</>}</div>
             <h1>{r.title}</h1>
           </div>
           {clockFor ? (
@@ -44,8 +43,7 @@ export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) 
         </dl>
 
         <Actions r={r} wallet={wallet} now={now} reload={reload} />
-        {r.mode === 'trading' && !r.paper && wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey && p.alive) && (r.status === 'open' || r.status === 'live') && <RealDesk room={r} wallet={wallet} />}
-        {r.paper && wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey && p.alive) && (r.status === 'open' || r.status === 'live') && <PaperDesk room={r} wallet={wallet} />}
+        {r.mode === 'trading' && wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey && p.alive) && (r.status === 'open' || r.status === 'live') && <Desk room={r} wallet={wallet} />}
         {r.mode === 'picks' && wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey && p.alive) && (r.status === 'open' || r.status === 'live') && <Picker wallet={wallet} room={r} onPicked={reload} now={now} />}
 
         <div className="tabs">

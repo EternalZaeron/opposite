@@ -1,0 +1,23 @@
+// room markets + per-order leverage on the paper desk
+import { generateKeyPairSigner, signBytes, getTransactionDecoder, getBase64Encoder, getBase64EncodedWireTransaction, partiallySignTransaction } from '@solana/kit';
+const B = process.env.ARENA_URL ?? 'http://localhost:8790/api/arena';
+const req = async (p: string, b?: any, h: Record<string, string> = {}) => { const r = await fetch(B + p, b ? { method: 'POST', headers: { 'content-type': 'application/json', ...h }, body: JSON.stringify(b) } : {}); const j = await r.json(); if (!r.ok) throw new Error(p + ': ' + j.error); return j; };
+const sign = async (tx: string, s: any) => getBase64EncodedWireTransaction(await partiallySignTransaction([s.keyPair], getTransactionDecoder().decode(getBase64Encoder().encode(tx)) as any));
+const run = async (p: string, b: any, s: any) => { const { tx, room } = await req(p, b); await req('/send', { tx: await sign(tx, s), room: room ?? b.room }); return room; };
+const token = async (k: any) => { const m = await req('/chat-auth/message', { wallet: k.address }); const sig = Buffer.from(await signBytes(k.keyPair.privateKey, new TextEncoder().encode(m.message))).toString('base64'); return (await req('/chat-auth/verify', { wallet: k.address, signature: sig })).token; };
+const A = await generateKeyPairSigner();
+await req('/faucet', { wallet: A.address });
+const room = await run('/create', { title: 'Desk check', mode: 'trading', paper: true, markets: ['SOL', 'BTC'], entry: 1, maxPlayers: 4, roundMins: 15, rounds: 2, startInMins: 0, payout: 'winner', wallet: A.address }, A);
+await run('/join', { wallet: A.address, room }, A);
+await req('/bot', { room, wallet: A.address });
+await run('/start', { wallet: A.address, room }, A);
+const v = await req('/rooms/' + room); console.log('markets', v.markets, 'status', v.status);
+const t = await token(A), H = { 'x-arena-token': t };
+console.log('long SOL 3000 @20x', (await req('/paper/order', { room, symbol: 'SOL', side: 'buy', usd: 3000, leverage: 20 }, H)).price);
+console.log('short BTC 20000 @5x', (await req('/paper/order', { room, symbol: 'BTC', side: 'sell', usd: 20000, leverage: 5 }, H)).price);
+await req('/paper/order', { room, symbol: 'ETH', side: 'buy', usd: 100, leverage: 2 }, H).then(() => console.log('BAD eth'), (e) => console.log('ETH ->', e.message));
+await req('/paper/order', { room, symbol: 'SOL', side: 'buy', usd: 100, leverage: 500 }, H).then(() => console.log('BAD lev'), (e) => console.log('500x ->', e.message));
+await req('/paper/order', { room, symbol: 'SOL', side: 'buy', usd: 60000, leverage: 10 }, H).then(() => console.log('BAD margin'), (e) => console.log('margin ->', e.message));
+const bk = await req(`/paper/${room}?wallet=${A.address}`); console.log('equity', bk.equity.toFixed(2), 'used', bk.used.toFixed(2), 'free', bk.free.toFixed(2), bk.pos.map((p: any) => `${p.symbol} ${p.lev}x`).join(' '));
+const c = await req('/candles?symbol=SOL&tf=15m'); console.log('candles', c.candles.length, c.candles.at(-1));
+console.log('room', room, 'creator', A.address);
