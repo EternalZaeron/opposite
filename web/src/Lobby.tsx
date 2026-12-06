@@ -194,7 +194,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
             <div className="fl span2"><span>Money</span>
               <div className="seg">
                 <button className={f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: true })}>Paper: virtual $10,000 each</button>
-                <button className={!f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: false })}>Real: your own Phoenix account</button>
+                <button className={!f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: false })}>Real: Phoenix perps, your own USDC</button>
               </div>
             </div>
           )}
@@ -212,7 +212,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
         </div>
         <p className="fnote">
           {f.mode === 'trading'
-            ? f.paper ? 'Everyone gets a virtual $10,000 and trades perps here at Phoenix live prices, up to 10×. Each round, players are ranked by the change in their equity over that round. No trade in a round means out. The bottom half is out. Only the buy-in is real money.' : 'Each round, players are ranked by the return on their Phoenix perps over exactly that round: closed and open result, less fees and funding, against the most the account held. No trade in a round means out. The bottom half is out.'
+            ? f.paper ? 'Everyone gets a virtual $10,000 and trades perps here at Phoenix live prices, up to 10×. Each round, players are ranked by the change in their equity over that round. No trade in a round means out. The bottom half is out. Only the buy-in is real money.' : 'Real money: players trade Phoenix perps from the room with their own USDC, and only orders placed in the room count. Each round, players are ranked by the result of those orders over exactly that round, closed and open, less fees, against the most their Phoenix account held. No trade in a round means out. The bottom half is out.'
             : 'Before each round, every player picks a side of a Polymarket market that ends inside it. A wrong pick or no pick means out. If everyone misses, everyone stays.'}
           {' '}With every seat taken the prize pool is <b className="num">{money(pool)}</b>.
         </p>

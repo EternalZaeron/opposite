@@ -4,6 +4,7 @@ import { clock, explorer, len, money, payoutShares, place, post, short, signAndS
 import { Lock, STATE } from './Lobby';
 import { Chat } from './Chat';
 import { PaperDesk } from './Paper';
+import { RealDesk } from './Real';
 
 type Tab = 'standings' | 'payouts' | 'structure' | 'chat';
 
@@ -42,6 +43,7 @@ export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) 
         </dl>
 
         <Actions r={r} wallet={wallet} now={now} reload={reload} />
+        {r.mode === 'trading' && !r.paper && wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey && p.alive) && (r.status === 'open' || r.status === 'live') && <RealDesk room={r} wallet={wallet} />}
         {r.paper && wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey && p.alive) && (r.status === 'open' || r.status === 'live') && <PaperDesk room={r} wallet={wallet} />}
         {r.mode === 'picks' && wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey && p.alive) && (r.status === 'open' || r.status === 'live') && <Picker wallet={wallet} room={r} onPicked={reload} now={now} />}
 
@@ -57,7 +59,7 @@ export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) 
         {r.status === 'settled' && (
           <p className="proof">
             Winners were written to Solana{r.settleSig && <> in <a href={explorer(r.settleSig)} target="_blank" rel="noreferrer">this transaction</a></>}, together with a hash of every round’s scores
-            {r.resultsHash && <> (<a href={`/api/arena/results/${r.pda}`} target="_blank" rel="noreferrer">the scores</a>, sha256 <span className="num">{r.resultsHash.slice(0, 12)}…</span>)</>}. Trading scores can be recomputed from Phoenix’s public PnL for each wallet.
+            {r.resultsHash && <> (<a href={`/api/arena/results/${r.pda}`} target="_blank" rel="noreferrer">the scores</a>, sha256 <span className="num">{r.resultsHash.slice(0, 12)}…</span>)</>}. Trading scores can be recomputed from each wallet’s public Phoenix fills.
           </p>
         )}
       </section>
@@ -91,11 +93,11 @@ function Actions({ r, wallet, now, reload }: { r: Room; wallet: WalletState; now
       ) : <span className="muted">Every seat is taken.</span>)}
       {isHost && r.status === 'open' && <button className="btn gold" disabled={!!busy || r.players.length < 2} title={r.players.length < 2 ? 'Needs at least two players' : 'Start the first round now'} onClick={() => act('start', '/api/arena/start')}>{busy === 'start' ? 'Confirm in your wallet…' : r.players.length < 2 ? 'Start now · needs 2 players' : `Start now · ${r.players.length} players`}</button>}
       {me && r.status === 'open' && <><span className="acts-note">{r.hostStart ? (isHost ? 'You’re registered. Start it when everyone is in.' : 'You’re registered. It starts when the host starts it.') : `You’re registered. It starts ${startLabel(r.startTs)}.`}</span><button className="btn ghost" disabled={!!busy} onClick={() => act('leave', '/api/arena/leave')}>{busy === 'leave' ? 'Confirm…' : 'Unregister'}</button></>}
-      {me && r.status === 'live' && <span className="acts-note">{me.alive ? (r.mode === 'trading' ? (r.paper ? 'You’re in. Trade below before the round ends: no trade means out.' : 'You’re in. Trade Phoenix perps from this wallet before the round ends: no trade means out.') : 'You’re in. Pick before the next round starts.') : 'You’re out of this room.'}</span>}
+      {me && r.status === 'live' && <span className="acts-note">{me.alive ? (r.mode === 'trading' ? (r.paper ? 'You’re in. Trade below before the round ends: no trade means out.' : 'You’re in. Trade on the Phoenix desk below before the round ends: only orders placed here count, and no trade means out.') : 'You’re in. Pick before the next round starts.') : 'You’re out of this room.'}</span>}
       {myPlace >= 0 && r.status === 'settled' && !me?.claimed && <button className="btn gold" disabled={!!busy} onClick={() => act('claim', '/api/arena/claim')}>{busy === 'claim' ? 'Confirm…' : `Collect ${money(r.amounts[myPlace] ?? 0)} · ${place(myPlace)} place`}</button>}
       {myPlace >= 0 && me?.claimed && <span className="acts-note">You finished {place(myPlace)} and collected {money(r.amounts[myPlace] ?? 0)}.</span>}
       {canRefund && <button className="btn gold" disabled={!!busy} onClick={() => act('refund', '/api/arena/refund')}>{busy === 'refund' ? 'Confirm…' : `Take back your ${money(r.entry)}`}</button>}
-      {me?.alive && r.mode === 'trading' && !r.paper && r.status === 'live' && <a className="btn ghost" href="https://app.phoenix.trade" target="_blank" rel="noreferrer">Trade on Phoenix</a>}
+      
       <span className="grow" />
       <button className="btn ghost" onClick={() => { navigator.clipboard?.writeText(location.href); setMsg({ t: 'Invite link copied.' }); }}>Copy invite link</button>
       {msg && <div className={`acts-msg${msg.bad ? ' bad' : ''}`}>{msg.t} {msg.sig && <a href={explorer(msg.sig)} target="_blank" rel="noreferrer">View transaction</a>}</div>}

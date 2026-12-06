@@ -12,6 +12,8 @@
  * rooms after checking the password, and posts the winners once the room ends. It cannot send the pot anywhere but
  * to the room's own players, and past the deadline every player can take their entry back.
  */
+import { phoenixFills as phoenixFillsFull, phoenixAccount, phoenixMarket, phoenixHedgeIxs, phoenixCloseIxs, phoenixRegisterIxs, phoenixRegisterSend } from './phoenix.ts';
+import { rpc as mainnetRpc } from './mainnet.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, createPublicKey, verify, scryptSync, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
@@ -192,6 +194,9 @@ CREATE TABLE IF NOT EXISTS paper_cash (room TEXT NOT NULL, wallet TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS paper_pos (room TEXT NOT NULL, wallet TEXT NOT NULL, symbol TEXT NOT NULL, size REAL NOT NULL, entry REAL NOT NULL, PRIMARY KEY (room, wallet, symbol));
 CREATE TABLE IF NOT EXISTS paper_fills (id INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL, wallet TEXT NOT NULL, round INTEGER NOT NULL, symbol TEXT NOT NULL, size REAL NOT NULL, price REAL NOT NULL, fee REAL NOT NULL, at_ms INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS paper_fills_by ON paper_fills (room, wallet, round);
+CREATE TABLE IF NOT EXISTS real_orders (signature TEXT PRIMARY KEY, room TEXT NOT NULL, wallet TEXT NOT NULL, round INTEGER NOT NULL, at_ms INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS real_orders_by ON real_orders (room, wallet);
+CREATE TABLE IF NOT EXISTS round_marks (room TEXT NOT NULL, k INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (room, k));
 `);
 interface RoomRow { paper: number; host_start: number; pda: string; id: string; creator: string; title: string; mode: number; entry: number; max_players: number; private: number; pass: string | null; start_ts: number; round_secs: number; rounds: number; end_ts: number; created_ms: number; settle_sig: string | null; results_hash: string | null }
 const roomRow = (pda: string) => db.prepare('SELECT * FROM rooms WHERE pda = ?').get(pda) as RoomRow | undefined;
@@ -223,16 +228,48 @@ async function equityNow(wallet: string): Promise<number> {
   return (s.snapshot?.subaccounts ?? []).reduce((t: number, sa: any) => t + (Number(sa.margin?.effectiveCollateral?.ui) || 0), 0);
 }
 
+/** Phoenix prices at a round boundary k (the start of round k), kept so a round is valued at exactly its own start and end */
+function boundaryMarks(room: string, k: number): Map<string, number> | null {
+  const r = db.prepare('SELECT json FROM round_marks WHERE room = ? AND k = ?').get(room, k) as { json: string } | undefined;
+  return r ? new Map(Object.entries(JSON.parse(r.json) as Record<string, number>)) : null;
+}
+/** what a wallet's Opposite trades in this room are worth at time T: realised result less fees, plus open positions at `marks` */
+function valueAt(fills: RealFill[], T: number, marks: Map<string, number>) {
+  const pos = new Map<string, { size: number; entry: number }>();
+  let v = 0;
+  for (const f of fills) {
+    if (f.t > T * 1000) break;
+    const d = f.side === 'buy' ? f.size : -f.size;
+    const p = pos.get(f.symbol) ?? { size: 0, entry: f.price };
+    v -= f.fee;
+    if (p.size !== 0 && Math.sign(d) !== Math.sign(p.size)) {
+      const closed = Math.min(Math.abs(d), Math.abs(p.size)) * Math.sign(p.size);
+      v += closed * (f.price - p.entry);
+      const size = p.size + d;
+      pos.set(f.symbol, { size, entry: Math.sign(size) !== Math.sign(p.size) ? f.price : p.entry });
+    } else {
+      const size = p.size + d;
+      pos.set(f.symbol, { size, entry: p.size === 0 ? f.price : (p.size * p.entry + d * f.price) / size });
+    }
+  }
+  for (const [sym, p] of pos) if (Math.abs(p.size) > 1e-12) v += p.size * ((marks.get(sym) ?? p.entry) - p.entry);
+  return v;
+}
+type RealFill = Awaited<ReturnType<typeof phoenixFillsFull>>[number];
+/** only trades sent through Opposite for this room count: Phoenix's fills are matched to the transactions we broadcast */
 async function scoreTrading(room: RoomRow, round: number, alive: string[], t1: number): Promise<Score[]> {
   const t0 = room.start_ts + round * room.round_secs;
+  const m0 = boundaryMarks(room.pda, round) ?? await paperMarks();
+  const m1 = (t1 >= t0 + room.round_secs ? boundaryMarks(room.pda, round + 1) : null) ?? await paperMarks();
   return Promise.all(alive.map(async (w) => {
     try {
-      const [n, fills] = await Promise.all([netAt(w, t0, t1), phoenixFills(w)]);
-      const trades = fills.filter((f) => f.t >= t0 * 1000 && f.t <= t1 * 1000).length;
+      const ours = new Set((db.prepare('SELECT signature FROM real_orders WHERE room = ? AND wallet = ?').all(room.pda, w) as { signature: string }[]).map((x) => x.signature));
+      const fills = ours.size ? (await phoenixFillsFull(w)).filter((f) => ours.has(f.signature)).sort((a, b) => a.t - b.t) : [];
+      const trades = fills.filter((f) => f.t > t0 * 1000 && f.t <= t1 * 1000).length;
       const e = db.prepare('SELECT start, peak FROM equity WHERE room = ? AND round = ? AND wallet = ?').get(room.pda, round, w) as { start: number | null; peak: number } | undefined;
-      // the base is the most the account held during the round, so money added after the start can't inflate the return
+      // the base is the most the Phoenix account held during the round, so money added after the start can't inflate the return
       const base = Math.max(e?.peak ?? 0, e?.start ?? 0);
-      const pnl = n.end - n.start;
+      const pnl = valueAt(fills, t1, m1) - valueAt(fills, t0, m0);
       return { wallet: w, out: false, pnl, base, pct: (pnl / Math.max(base, 1)) * 100, trades };
     } catch { return { wallet: w, out: false, pnl: 0, base: 0, pct: 0, trades: 0, why: 'Phoenix did not answer', failed: true }; }
   }));
@@ -326,9 +363,16 @@ function paperFill(room: string, wallet: string, round: number, symbol: string, 
 /** equity at each round's start and end, taken by the clock (every few seconds) so a round is judged on exactly its own time */
 async function paperSnapshots() {
   const t = now();
-  const rooms = db.prepare('SELECT * FROM rooms WHERE paper = 1 AND settle_sig IS NULL AND start_ts <= ? AND end_ts + 3600 > ?').all(t, t) as unknown as RoomRow[];
-  if (!rooms.length) return;
+  const all = db.prepare('SELECT * FROM rooms WHERE mode = 0 AND settle_sig IS NULL AND start_ts <= ? AND end_ts + 3600 > ?').all(t, t) as unknown as RoomRow[];
+  if (!all.length) return;
   const m = await paperMarks();
+  // real rooms: the prices at each round boundary as it passes
+  for (const room of all.filter((r) => !r.paper)) {
+    for (let k = 0; k <= room.rounds && room.start_ts + k * room.round_secs <= t; k++) {
+      db.prepare('INSERT INTO round_marks (room, k, json) VALUES (?, ?, ?) ON CONFLICT DO NOTHING').run(room.pda, k, JSON.stringify(Object.fromEntries(m)));
+    }
+  }
+  const rooms = all.filter((r) => r.paper);
   for (const room of rooms) {
     const { entries } = await chainState(room.pda, 30_000).catch(() => ({ entries: [] as { player: string }[] }));
     const players = entries.map((e) => e.player);
@@ -521,6 +565,16 @@ async function liveTrading(row: RoomRow, k: number, alive: string[], t1: number)
 }
 
 // ---------------- HTTP ----------------
+/** the first account of a signed transaction's message is the fee payer (legacy or v0) */
+function feePayerOf(raw: Buffer): string | null {
+  let o = 0;
+  const cu16 = () => { let v = 0, sh = 0; for (;;) { const x = raw[o++]; v |= (x & 0x7f) << sh; if (!(x & 0x80)) return v; sh += 7; } };
+  const nsig = cu16(); o += 64 * nsig;
+  if (raw[o] & 0x80) o += 1; // version prefix
+  o += 3; // header
+  if (cu16() < 1) return null;
+  return dec.decode(raw.subarray(o, o + 32)) as string;
+}
 const isKey = (s: unknown): s is string => typeof s === 'string' && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s);
 function verifySig(pubkey: string, message: string, sigB64: string) {
   const key = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(enc.encode(address(pubkey)))]), format: 'der', type: 'spki' });
@@ -551,6 +605,18 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const viewer = url.searchParams.get('wallet') ?? undefined;
       return ok(await roomView(row, isKey(viewer) ? viewer : undefined));
     }
+    // ---- real perps: orders are built here, signed in the player's wallet, and sent by us, so we know which trades are Opposite's ----
+    const rv = /^\/api\/arena\/real\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(p);
+    if (rv) {
+      const w = url.searchParams.get('wallet');
+      const m = await paperMarks();
+      if (!isKey(w)) return ok({ markets: [...m.keys()] });
+      const acct = await phoenixAccount(w).catch((e) => ({ error: (e as Error).message }));
+      if ("error" in acct) return bad(acct.error, 400);
+      const ours = new Set((db.prepare('SELECT signature FROM real_orders WHERE room = ? AND wallet = ?').all(rv[1], w) as { signature: string }[]).map((x) => x.signature));
+      return ok({ ...acct, markets: [...m.entries()].map(([symbol, mark]) => ({ symbol, mark })), positions: acct.positions.map((x) => ({ ...x, mark: m.get(x.symbol) ?? 0 })), orders: ours.size });
+    }
+
     const pv = /^\/api\/arena\/paper\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(p);
     if (pv) {
       const row = roomRow(pv[1]);
@@ -594,6 +660,43 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
     const b = await readBody(req);
 
     // ---- paper trading ----
+    if (p === '/api/arena/real/register') {
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
+      return ok(b.transaction ? await phoenixRegisterSend(b.wallet, String(b.transaction)) : await phoenixRegisterIxs(b.wallet));
+    }
+    if (p === '/api/arena/real/order' || p === '/api/arena/real/close' || p === '/api/arena/real/send') {
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
+      const row0 = isKey(b.room) ? roomRow(b.room) : undefined;
+      if (!row0 || row0.mode !== 0 || row0.paper) return bad('No such real-money room.', 404);
+      const { room: chain, entries } = await chainState(row0.pda);
+      const row = syncStart(row0, chain);
+      if (!chain || chain.settled || chain.cancelled) return bad('The room is over.');
+      const t = now(), k = Math.floor((t - row.start_ts) / row.round_secs);
+      if (t < row.start_ts) return bad('Trading opens when the room starts.');
+      if (k >= row.rounds) return bad('The room is over.');
+      if (!aliveAfter(entries.map((e) => e.player), roundsOf(row.pda)).includes(b.wallet)) return bad('You are not playing in this room.', 403);
+      if (p === '/api/arena/real/order') {
+        const symbol = String(b.symbol ?? '');
+        const mark = (await paperMarks()).get(symbol);
+        if (!mark) return bad('Unknown market.');
+        const usd = Number(b.usd), lev = Math.round(Number(b.leverage));
+        if (!(usd >= 5 && usd <= 100_000)) return bad('Order size is $5 to $100,000.');
+        const acct = await phoenixAccount(b.wallet);
+        if (!acct.registered) return bad('Create your Phoenix account first (one signature, Phoenix pays for it).');
+        if (acct.crossCollateral < usd / lev) return bad(`This order needs $${(usd / lev).toFixed(2)} of margin and $${acct.crossCollateral.toFixed(2)} is free on Phoenix. Deposit USDC on Phoenix first.`);
+        return ok(await phoenixHedgeIxs({ authority: b.wallet, symbol, side: b.side === 'sell' ? 'sell' : 'buy', quantity: usd / mark, collateral: usd / lev, leverage: lev }));
+      }
+      if (p === '/api/arena/real/close') return ok(await phoenixCloseIxs(b.wallet, String(b.symbol ?? ''), Number.isInteger(b.subaccount) ? b.subaccount : undefined));
+      // send: the player's own signed transaction, paid by the player; we only broadcast it and remember it for this room
+      const raw = Buffer.from(String(b.tx ?? ''), 'base64');
+      if (raw.length < 100 || raw.length > 1232) return bad('Bad transaction.');
+      if (feePayerOf(raw) !== b.wallet) return bad('This transaction is not from your wallet.');
+      const sig = await mainnetRpc<string>('sendTransaction', [raw.toString('base64'), { encoding: 'base64', skipPreflight: false, maxRetries: 3 }]);
+      db.prepare('INSERT OR IGNORE INTO real_orders (signature, room, wallet, round, at_ms) VALUES (?, ?, ?, ?, ?)').run(sig, row.pda, b.wallet, k, Date.now());
+      liveCache.clear();
+      return ok({ signature: sig });
+    }
+
     if (p === '/api/arena/paper/order') {
       const sess = db.prepare('SELECT wallet, expires_ms FROM chat_sessions WHERE token = ?').get(String(req.headers['x-arena-token'] ?? '')) as { wallet: string; expires_ms: number } | undefined;
       if (!sess || sess.expires_ms < Date.now()) return bad('Sign in to trade.', 401);
@@ -781,6 +884,6 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
     }
     return bad('Not found.', 404);
   } catch (e) {
-    return bad((e as Error).message, 502);
+    return bad((e as Error).message, 400);
   }
 }
