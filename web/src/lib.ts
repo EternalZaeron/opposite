@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { VersionedTransaction } from '@solana/web3.js';
 import type { WalletState } from './wallet';
 
@@ -27,9 +27,11 @@ export function usePoll<T>(path: string | null, ms: number): [T | null, () => vo
   const [err, setErr] = useState<string | null>(null);
   const [n, setN] = useState(0);
   const reload = useCallback(() => setN((x) => x + 1), []);
+  const shown = useRef<string | null>(path);
   useEffect(() => {
     if (!path) { setData(null); return; }
     let live = true;
+    if (shown.current !== path) { shown.current = path; setData(null); setErr(null); } // a new path never shows the previous one's data (a reload keeps it)
     const go = () => api<T>(path).then((d) => { if (live) { setData(d); setErr(null); } }).catch((e) => live && setErr((e as Error).message));
     go();
     const t = setInterval(go, ms);
@@ -67,7 +69,8 @@ export async function signText(wallet: WalletState, text: string) {
 }
 
 export const explorer = (sig: string) => `https://explorer.solana.com/tx/${sig}?cluster=devnet`;
-export const money = (x: number): string => x < 0 ? `-${money(-x)}` : `$${x.toLocaleString('en-US', { minimumFractionDigits: x % 1 ? 2 : 0, maximumFractionDigits: 2 })}`;
+/** dollars: whole amounts without cents ($3,000), others with two ($12.50); decided after rounding, so 3999.999 is $4,000 */
+export const money = (x: number): string => { const c = Math.round(x * 100) / 100; return c < 0 ? `-${money(-c)}` : `$${c.toLocaleString('en-US', { minimumFractionDigits: c % 1 ? 2 : 0, maximumFractionDigits: 2 })}`; };
 export const short = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
 export const clock = (secs: number) => {
   const s = Math.max(0, Math.floor(secs));

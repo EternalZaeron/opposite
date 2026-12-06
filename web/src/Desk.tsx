@@ -29,8 +29,9 @@ interface Engine {
   signs: string;
 }
 
-export const price = (x: number) => (x == null || !isFinite(x) ? '—' : x >= 1000 ? x.toLocaleString('en-US', { maximumFractionDigits: 1 }) : x >= 1 ? x.toFixed(2) : x.toPrecision(4));
-const pct = (x: number) => `${x >= 0 ? '+' : ''}${x.toFixed(2)}%`;
+/** a market price with the same digits across a row: 46,856 · 4,051.2 · 182.40 · 62.31 · 1.2934 · 0.0004512 */
+export const price = (x: number) => (x == null || !isFinite(x) ? '—' : x >= 10_000 ? x.toLocaleString('en-US', { maximumFractionDigits: 0 }) : x >= 1000 ? x.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : x >= 10 ? x.toFixed(2) : x >= 1 ? x.toFixed(4) : x.toPrecision(4));
+const pct = (x: number) => (Math.abs(x) < 0.005 ? '0.00%' : `${x > 0 ? '+' : ''}${x.toFixed(2)}%`);
 const compact = (x: number) => (x >= 1e9 ? `$${(x / 1e9).toFixed(2)}B` : x >= 1e6 ? `$${(x / 1e6).toFixed(2)}M` : x >= 1e3 ? `$${(x / 1e3).toFixed(1)}K` : `$${x.toFixed(0)}`);
 const friendly = (e: unknown) => { const m = (e as Error)?.message || String(e); return /reject|cancel|denied/i.test(m) ? 'You cancelled it in your wallet.' : m; };
 const numOrNull = (s: string) => { const n = Number(s); return s.trim() && n > 0 ? n : null; };
@@ -78,7 +79,7 @@ function usePaper(room: Room, wallet: WalletState, on: boolean): Engine {
 
 // ---------- real: Phoenix orders built by Opposite, signed in the player's wallet ----------
 interface ApiIx { programId: string; keys: { pubkey: string; isSigner: boolean; isWritable: boolean }[]; data: number[] }
-interface Built { instructions: ApiIx[]; blockhash: string; lastValidBlockHeight: number }
+interface Built { instructions: ApiIx[]; blockhash: string; lastValidBlockHeight: number; build?: string }
 interface Acct { registered: boolean; crossCollateral: number; positions: { symbol: string; size: number; entry: number; subaccount: number; collateral: number; mark: number; tp: number | null; sl: number | null }[]; orders: number }
 function toTx(b: Built, payer: string, computeUnits?: number) {
   const ixs = b.instructions.map((i) => new TransactionInstruction({
@@ -95,7 +96,7 @@ function useReal(room: Room, wallet: WalletState, on: boolean): Engine {
   const run = async (build: () => Promise<Built>) => {
     const b = await build();
     const signed = (await prov(wallet).signTransaction(toTx(b, wallet.pubkey!, 600_000))) as VersionedTransaction;
-    await post<{ signature: string }>('/api/arena/real/send', { room: room.pda, wallet: wallet.pubkey, tx: Buffer.from(signed.serialize()).toString('base64') });
+    await post<{ signature: string }>('/api/arena/real/send', { room: room.pda, wallet: wallet.pubkey, build: b.build, tx: Buffer.from(signed.serialize()).toString('base64') });
     setTimeout(reload, 2500);
     return 'Sent to Phoenix.';
   };
@@ -409,10 +410,10 @@ export function Desk({ room, wallet }: { room: Room; wallet: WalletState }) {
                     <td className="r num hide-n dk-liq">{p.liq ? price(p.liq) : '—'}</td>
                     <td className="r num hide-n">{p.tp || p.sl ? `${p.tp ? price(p.tp) : '—'} / ${p.sl ? price(p.sl) : '—'}` : '—'}</td>
                     <td className={`r num ${p.pnl >= 0 ? 'up' : 'down'}`}>{p.pnl >= 0 ? '+' : ''}{money(p.pnl)}{roe != null && <span className="dk-roe hide-n"> {pct(roe)}</span>}</td>
-                    <td className="r dk-acts">
+                    <td className="r"><div className="dk-acts">
                       {p.setTpSl && <button className="btn sm" disabled={!live || !!busy} onClick={(x) => { x.stopPropagation(); setEditing(editing === p.key ? null : p.key); }}>TP/SL</button>}
                       <button className="btn sm" disabled={!live || !!busy} onClick={(x) => { x.stopPropagation(); act('close' + p.key, p.close).catch(() => {}); }}>{busy === 'close' + p.key ? '…' : 'Close'}</button>
-                    </td>
+                    </div></td>
                   </tr>
                   {editing === p.key && p.setTpSl && <tr className="dk-edit-row"><td colSpan={8}><TpSlEdit p={p} onSave={(a, b) => act('tpsl', () => p.setTpSl!(a, b)).then(() => {})} onDone={() => setEditing(null)} /></td></tr>}
                 </Fragment>
@@ -437,10 +438,10 @@ export function Desk({ room, wallet }: { room: Room; wallet: WalletState }) {
         ))}
         {tab === 'fills' && (!e.fills?.length ? <p className="dk-empty faint">No trades yet.</p> : (
           <div className="dk-table"><table>
-            <thead><tr><th>Time</th><th>Market</th><th className="hide-n">Type</th><th className="r">Size</th><th className="r">Price</th><th className="r hide-n">Fee</th><th className="r">Devnet</th></tr></thead>
+            <thead><tr><th className="hide-xs">Time</th><th>Market</th><th className="hide-n">Type</th><th className="r">Size</th><th className="r">Price</th><th className="r hide-n">Fee</th><th className="r">Devnet</th></tr></thead>
             <tbody>{e.fills.map((f, i) => (
               <tr key={i}>
-                <td className="num faint">{new Date(f.at_ms).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}</td>
+                <td className="num faint hide-xs">{new Date(f.at_ms).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}</td>
                 <td><span className={`dk-dir ${f.size > 0 ? 'up' : 'down'}`}>{f.size > 0 ? 'Buy' : 'Sell'}</span> <b>{f.symbol}</b></td>
                 <td className="hide-n faint">{KIND[f.kind ?? 'order'] ?? f.kind}</td>
                 <td className="r num">{money(Math.abs(f.size) * f.price)}</td>

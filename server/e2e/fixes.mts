@@ -6,7 +6,7 @@ const sign = async (tx: string, s: any) => getBase64EncodedWireTransaction(await
 const run = async (p: string, b: any, s: any) => { const { tx, room } = await req(p, b); await req('/send', { tx: await sign(tx, s), room: room ?? b.room }); return room; };
 const A = await generateKeyPairSigner();
 await req('/faucet', { wallet: A.address });
-const room = await run('/create', { title: 'Fix check', mode: 'trading', paper: true, entry: 5, maxPlayers: 6, roundMins: 30, rounds: 3, startInMins: 0, payout: 'top3', wallet: A.address }, A);
+const room = await run('/create', { title: 'Fix check', mode: 'trading', paper: true, entry: 5, maxPlayers: 6, roundMins: 30, rounds: 3, startInMins: 0, payout: 'top3', unlisted: true, wallet: A.address }, A);
 await run('/join', { wallet: A.address, room }, A);
 await req('/bot', { room, wallet: A.address });
 await run('/start', { wallet: A.address, room }, A);

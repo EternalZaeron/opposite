@@ -6,8 +6,8 @@ const sign = async (tx: string, s: any) => getBase64EncodedWireTransaction(await
 const run = async (p: string, b: any, s: any) => { const { tx, room } = await req(p, b); await req('/send', { tx: await sign(tx, s), room: room ?? b.room }); return room; };
 const A = await generateKeyPairSigner();
 await req('/faucet', { wallet: A.address });
-console.log('real room refused:', (await raw('/create', { title: 'x', mode: 'picks', paper: false, entry: 5, maxPlayers: 6, roundMins: 1440, rounds: 2, startInMins: 30, payout: 'top3', wallet: A.address })).j.error);
-const room = await run('/create', { title: 'Demo bets check', mode: 'picks', entry: 5, maxPlayers: 6, roundMins: 1440, rounds: 2, startInMins: 30, payout: 'top3', wallet: A.address }, A);
+console.log('real room refused:', (await raw('/create', { title: 'x', mode: 'picks', paper: false, entry: 5, maxPlayers: 6, roundMins: 1440, rounds: 2, startInMins: 30, payout: 'top3', unlisted: true, wallet: A.address })).j.error);
+const room = await run('/create', { title: 'Demo bets check', mode: 'picks', entry: 5, maxPlayers: 6, roundMins: 1440, rounds: 2, startInMins: 30, payout: 'top3', unlisted: true, wallet: A.address }, A);
 await run('/join', { wallet: A.address, room }, A);
 const mk = await req(`/markets/${room}`);
 console.log('markets', mk.markets.length, 'with price', mk.markets.filter((m: any) => m.yesPrice != null).length);
@@ -21,5 +21,9 @@ console.log('paper/order with pick nonce:', (await raw('/paper/order', { room, w
 const r = await req('/pick/order', { room, wallet: A.address, nonce: b2.nonce, tx: await sign(b2.tx, A) });
 console.log(r.message, r.signature.slice(0, 12));
 const v = await req(`/rooms/${room}?wallet=${A.address}`);
-console.log('myPick', JSON.stringify(v.myPick ?? v.room?.myPick));
+console.log('myPick without key (hidden):', JSON.stringify(v.myPick));
+const v2 = await req(`/rooms/${room}?wallet=${A.address}&key=${r.key}`);
+console.log('myPick with key:', JSON.stringify(v2.myPick).slice(0, 120));
+const memo = await fetch('https://api.devnet.solana.com', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getTransaction', params: [r.signature, { encoding: 'json', maxSupportedTransactionVersion: 0, commitment: 'confirmed' }] }) }).then((x) => x.json());
+console.log('on-chain memo:', (memo.result?.meta?.logMessages ?? []).find((l: string) => /Memo/.test(l) && /commitment/.test(l))?.slice(0, 160));
 console.log('bad stake:', (await raw('/pick/build', { room, wallet: A.address, market: m.marketId, isYes: true, usd: 5000 })).j.error);

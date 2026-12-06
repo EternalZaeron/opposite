@@ -50,7 +50,7 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
     <section className="hero">
       <div className="hero-in">
         <h1>Last one standing<br />takes the pot.</h1>
-        <p>Everyone pays the same buy-in. Each round the weaker half is out: by the return on your own Phoenix perps, or by a wrong call on Polymarket. Whoever is left is paid by place.</p>
+        <p>Everyone pays the same buy-in. Each round the weaker half is out: by the return on demo perps at Phoenix prices, or by a wrong call on Polymarket. Whoever is left is paid by place.</p>
         <div className="hero-act">
           <button className="btn gold" onClick={() => setCreating(true)}>Create a room</button>
           {counts.upcoming > 0 && <button className="btn ghost" onClick={findSeat} title="Opens the soonest room with a free seat">Find a seat</button>}
@@ -164,6 +164,7 @@ function Peek({ r, wallet, now }: { r: Room; wallet: WalletState; now: number })
 }
 
 function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose: () => void; onDone: (pda: string) => void }) {
+  const [made, setMade] = useState<string | null>(null);
   const [f, setF] = useState({ title: '', mode: 'trading' as 'trading' | 'picks', entry: 10, maxPlayers: 9, roundMins: 30, rounds: 3, startInMins: 15, password: '', payout: 'top3', paper: true, anyMarket: true, markets: [] as string[] });
   const [mq, setMq] = useState('');
   const [dm] = usePoll<{ markets: DeskMarket[] }>(f.mode === 'trading' ? '/api/arena/desk/markets' : null, 60_000);
@@ -244,16 +245,16 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
         {(problem || err) && <p className="ferr">{problem ?? err}</p>}
         <div className="modal-f">
           <button className="btn ghost" onClick={onClose}>Cancel</button>
-          <button className="btn gold" disabled={busy || !wallet.pubkey || !!problem} onClick={async () => {
+          {made ? <button className="btn gold" onClick={() => onDone(made)}>Open the room</button> : <button className="btn gold" disabled={busy || !wallet.pubkey || !!problem} onClick={async () => {
             setBusy(true); setErr(null);
             try {
               const r = await signAndSend(wallet, '/api/arena/create', { ...f, markets: f.mode === 'trading' && !f.anyMarket ? f.markets : undefined });
               // the creator plays too: a second signature pays their own buy-in
-              await signAndSend(wallet, '/api/arena/join', { room: r.room, password: f.password }).catch(() => {});
-              onDone(r.room!);
+              try { await signAndSend(wallet, '/api/arena/join', { room: r.room, password: f.password }); onDone(r.room!); }
+              catch (e) { setMade(r.room!); setErr(`The room is created, but you don’t have a seat yet: ${(e as Error).message} You can join from the room.`); }
             } catch (e) { setErr((e as Error).message); }
             setBusy(false);
-          }}>{!wallet.pubkey ? 'Connect a wallet first' : busy ? 'Confirm in your wallet…' : `Create and take a seat · ${money(f.entry)}`}</button>
+          }}>{!wallet.pubkey ? 'Connect a wallet first' : busy ? 'Confirm in your wallet…' : `Create and take a seat · ${money(f.entry)}`}</button>}
         </div>
       </div>
     </div>

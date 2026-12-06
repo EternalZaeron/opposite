@@ -82,7 +82,7 @@ function Cashier({ wallet }: { wallet: WalletState }) {
     <div className="cashier">
       <span className="cashier-k">Balance</span>
       <b className="num">{bal ? money(bal.usd) : '…'}</b>
-      <button className="btn ghost sm" disabled={busy} title="Test dollars on Solana devnet, for playing before real money" onClick={async () => {
+      <button className="btn ghost sm" disabled={busy} title="Test dollars on Solana devnet, for buy-ins in demo rooms" onClick={async () => {
         setBusy(true);
         try { await post('/api/arena/faucet', { wallet: wallet.pubkey }); setMsg('Added $100 of test dollars'); reload(); } catch (e) { setMsg((e as Error).message); }
         setBusy(false);

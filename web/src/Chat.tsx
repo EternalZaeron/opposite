@@ -29,7 +29,8 @@ export function Chat({ room, wallet }: { room: Room; wallet: WalletState }) {
         const d = await api<{ messages: Msg[] }>(`/api/arena/chat/${room.pda}${lastId.current ? `?after=${lastId.current}` : ''}`);
         if (!live || !d.messages.length) return;
         lastId.current = d.messages[d.messages.length - 1].id;
-        setMsgs((m) => [...m, ...d.messages].slice(-300));
+        // two pulls can overlap (send + the interval): keep each message once
+        setMsgs((m) => { const seen = new Set(m.map((x) => x.id)); return [...m, ...d.messages.filter((x) => !seen.has(x.id))].slice(-300); });
       } catch { /* next tick */ }
     };
     pull.current = go;

@@ -160,7 +160,13 @@ button { cursor: pointer; }
 .modal-h { display: flex; align-items: center; padding: 16px 22px; border-bottom: 1px solid var(--line); }
 .modal-h h2 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -.02em; flex: 1; }
 .x { background: none; border: 0; font-size: 22px; color: var(--muted); line-height: 1; }
-.form { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 16px; padding: 18px 22px 6px; }
+.form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px 16px; padding: 18px 22px 6px; }
+.form input, .form select { min-width: 0; max-width: 100%; }
+@media (max-width: 560px) {
+  .form { grid-template-columns: minmax(0, 1fr); padding: 16px 16px 6px; }
+  .form .span2 { grid-column: auto; }
+  .form .seg { flex-wrap: wrap; }
+}
 .fl { display: flex; flex-direction: column; gap: 6px; }
 .fl > span { color: var(--muted); font-size: 12px; }
 .span2 { grid-column: span 2; }
@@ -255,6 +261,9 @@ button { cursor: pointer; }
 @media (max-width: 1180px) {
   .lobby { grid-template-columns: 190px minmax(0, 1fr); }
   .peek { display: none; }
+  /* buy-in and prize pool give way, so names and games keep their room */
+  .grow-h, .grow-r { grid-template-columns: 84px minmax(0, 1.6fr) minmax(0, 1fr) 64px 104px; }
+  .grow-h > :nth-child(4), .grow-h > :nth-child(5), .grow-r > :nth-child(4), .grow-r > :nth-child(5) { display: none; }
 }
 @media (max-width: 900px) {
   .room { grid-template-columns: 1fr; }
@@ -283,6 +292,7 @@ button { cursor: pointer; }
   .grow-r .g-name { grid-area: name; }
   .grow-r > span:nth-child(3) { grid-area: meta; font-size: 12.5px; }
   .grow-r .prize { grid-area: prize; }
+  .grow-r > span:nth-child(5) { display: block; }
   .grow-r .st { grid-area: state; text-align: right; }
   .room-main > :not(.room-top) { margin: 0 16px; }
   .room-top { padding: 14px 16px 20px; }
@@ -336,7 +346,7 @@ button { cursor: pointer; }
 .dk-menu { position: absolute; z-index: 30; top: calc(100% + 6px); left: -8px; width: 380px; max-width: calc(100vw - 32px); background: var(--raise); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 20px 50px rgba(0,0,0,.6); overflow: hidden; }
 .dk-menu input { width: 100%; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--text); font: inherit; padding: 11px 14px; outline: none; }
 .dk-menu-l { max-height: 360px; overflow-y: auto; padding: 4px; }
-.dk-menu-l button { width: 100%; display: grid; grid-template-columns: 18px 56px minmax(0, 1fr) auto 64px; align-items: center; gap: 10px; padding: 7px 10px; background: transparent; border: 0; border-radius: 6px; color: var(--dim); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; }
+.dk-menu-l button { width: 100%; display: grid; grid-template-columns: 18px minmax(56px, max-content) minmax(0, 1fr) auto 64px; align-items: center; gap: 10px; padding: 7px 10px; background: transparent; border: 0; border-radius: 6px; color: var(--dim); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; }
 .dk-menu-l button:hover, .dk-menu-l button.on { background: var(--hover); color: var(--text); }
 .dk-menu-l .num { text-align: right; }
 .dk-mname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -425,14 +435,26 @@ button { cursor: pointer; }
 .dk-link:hover { color: var(--text); }
 .dk-check { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--dim); cursor: pointer; user-select: none; }
 .dk-check input { accent-color: #e9ebee; margin: 0; }
-.dk-tpsl { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: -4px; }
+.dk-tpsl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; margin-top: -4px; }
+.dk-tpsl .dk-input, .dk-tpsl .dk-input input { min-width: 0; }
 .dk-input.sm input { font-size: 13px; padding: 7px 9px; }
 .dk-input.sm em { font-size: 11px; padding-right: 9px; }
 .dk-acts { display: flex; gap: 6px; justify-content: flex-end; }
 .dk-liq { color: #e0a63a; }
 .dk-edit-row td { background: var(--bg); padding: 0; cursor: default; }
 .dk-tpsl-edit { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; padding: 12px 14px; }
-.dk-tpsl-edit label { display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; color: var(--faint); min-width: 160px; flex: 1; }
+.dk-tpsl-edit label { display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; color: var(--faint); min-width: 140px; flex: 1 1 140px; }
+.dk-tpsl-edit .dk-input, .dk-tpsl-edit .dk-input input { min-width: 0; }
+.dk-tpsl-b { flex-basis: 100%; justify-content: flex-end; }
 .dk-tpsl-b { display: flex; gap: 6px; }
 .dk-table a { color: var(--muted); font-size: 12px; }
 .dk-table a:hover { color: var(--text); }
+
+/* the positions / orders / trades tables follow the width of their own box, not the window */
+.dk-pos { container-type: inline-size; }
+@container (max-width: 720px) {
+  .dk-table .hide-n { display: none; }
+}
+@container (max-width: 380px) {
+  .dk-table .hide-xs { display: none; }
+}
