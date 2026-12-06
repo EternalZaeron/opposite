@@ -161,6 +161,13 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
   useEffect(() => { if (!lengths.includes(f.roundMins)) setF((x) => ({ ...x, roundMins: lengths[0] })); }, [f.mode]); // eslint-disable-line
   const num = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setF({ ...f, [k]: Number(e.target.value) });
   const pool = f.entry * f.maxPlayers;
+  const STARTS = [[5, 'In 5 minutes'], [15, 'In 15 minutes'], [30, 'In 30 minutes'], [60, 'In 1 hour'], [180, 'In 3 hours'], [720, 'In 12 hours'], [1440, 'Tomorrow, same time']] as const;
+  // checked here first, so the button only sends what the server will accept
+  const problem = !(f.entry >= 1 && f.entry <= 1000) ? 'Buy-in is $1 to $1,000.'
+    : !(f.maxPlayers >= 2 && f.maxPlayers <= 64) ? 'A room has 2 to 64 seats.'
+    : !(f.rounds >= 1 && f.rounds <= 10) ? 'A room has 1 to 10 rounds.'
+    : f.password && f.password.length < 4 ? 'A password needs at least 4 characters.'
+    : null;
   return (
     <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="modal" role="dialog" aria-label="Create a room">
@@ -177,7 +184,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
           <label className="fl"><span>Seats</span><input className="num" type="number" min={2} max={64} value={f.maxPlayers} onChange={num('maxPlayers')} /></label>
           <label className="fl"><span>Rounds</span><input className="num" type="number" min={1} max={10} value={f.rounds} onChange={num('rounds')} /></label>
           <label className="fl"><span>Round length</span><select value={f.roundMins} onChange={num('roundMins')}>{lengths.map((m) => <option key={m} value={m}>{len(m * 60)}</option>)}</select></label>
-          <label className="fl"><span>Starts in, min</span><input className="num" type="number" min={2} max={10080} value={f.startInMins} onChange={num('startInMins')} /></label>
+          <label className="fl"><span>Starts</span><select value={f.startInMins} onChange={num('startInMins')}>{STARTS.map(([m, t]) => <option key={m} value={m}>{t}</option>)}</select></label>
           <label className="fl"><span>Password</span><input type="password" autoComplete="new-password" placeholder="none: anyone with the link" value={f.password} onChange={(e) => setF({ ...f, password: e.target.value })} /></label>
           <div className="fl span2"><span>Payouts</span>
             <div className="payopts">
@@ -191,10 +198,10 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
             : 'Before each round, every player picks a side of a Polymarket market that ends inside it. A wrong pick or no pick means out. If everyone misses, everyone stays.'}
           {' '}With every seat taken the prize pool is <b className="num">{money(pool)}</b>.
         </p>
-        {err && <p className="ferr">{err}</p>}
+        {(problem || err) && <p className="ferr">{problem ?? err}</p>}
         <div className="modal-f">
           <button className="btn ghost" onClick={onClose}>Cancel</button>
-          <button className="btn gold" disabled={busy || !wallet.pubkey} onClick={async () => {
+          <button className="btn gold" disabled={busy || !wallet.pubkey || !!problem} onClick={async () => {
             setBusy(true); setErr(null);
             try {
               const r = await signAndSend(wallet, '/api/arena/create', f);
