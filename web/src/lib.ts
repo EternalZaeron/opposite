@@ -6,7 +6,7 @@ export interface Score { wallet: string; out: boolean; why?: string; pnl?: numbe
 export type Status = 'open' | 'live' | 'ending' | 'settled' | 'cancelled' | 'void' | 'pending';
 export interface Room {
   pda: string; title: string; mode: 'trading' | 'picks'; entry: number; maxPlayers: number; private: boolean;
-  startTs: number; hostStart: boolean; roundSecs: number; rounds: number; endTs: number; creator: string; status: Status;
+  startTs: number; hostStart: boolean; paper: boolean; roundSecs: number; rounds: number; endTs: number; creator: string; status: Status;
   players: { wallet: string; claimed: boolean; alive: boolean }[]; pot: number; round: number; roundStart: number; roundEnd: number;
   results: { round: number; scores: Score[] }[]; live: Score[] | null; winners: string[]; amounts: number[]; payout: number[];
   settleDeadline: number | null; settleSig: string | null; resultsHash: string | null; myPick: { market: string; isYes: boolean; title: string } | null;
@@ -67,7 +67,7 @@ export async function signText(wallet: WalletState, text: string) {
 }
 
 export const explorer = (sig: string) => `https://explorer.solana.com/tx/${sig}?cluster=devnet`;
-export const money = (x: number) => `$${x.toLocaleString('en-US', { minimumFractionDigits: x % 1 ? 2 : 0, maximumFractionDigits: 2 })}`;
+export const money = (x: number): string => x < 0 ? `-${money(-x)}` : `$${x.toLocaleString('en-US', { minimumFractionDigits: x % 1 ? 2 : 0, maximumFractionDigits: 2 })}`;
 export const short = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
 export const clock = (secs: number) => {
   const s = Math.max(0, Math.floor(secs));
@@ -96,3 +96,16 @@ export const PAYOUTS = [
   { id: 'top5', name: 'Top 5', note: '40 / 25 / 15 / 12 / 8' },
   { id: 'even', name: 'Even split', note: 'among everyone left' },
 ] as const;
+
+/** one signed message (not a transaction) gives a token for chat and paper orders; kept per wallet in this browser */
+const TOKEN = (w: string) => `arena.chat.${w}`;
+export const readToken = (w: string) => { try { return localStorage.getItem(TOKEN(w)); } catch { return null; } };
+export const saveToken = (w: string, t: string | null) => { try { t ? localStorage.setItem(TOKEN(w), t) : localStorage.removeItem(TOKEN(w)); } catch { /* private mode */ } };
+export async function signIn(wallet: WalletState): Promise<string> {
+  if (!wallet.pubkey) throw new Error('Connect a wallet first.');
+  const { message } = await post<{ message: string }>('/api/arena/chat-auth/message', { wallet: wallet.pubkey });
+  const signature = await signText(wallet, message);
+  const { token } = await post<{ token: string }>('/api/arena/chat-auth/verify', { wallet: wallet.pubkey, signature });
+  saveToken(wallet.pubkey, token);
+  return token;
+}

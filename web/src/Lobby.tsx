@@ -8,7 +8,7 @@ type Show = 'upcoming' | 'running' | 'finished';
 export const STATE: Record<Room['status'], string> = {
   open: 'Registering', live: 'Running', ending: 'Paying out', settled: 'Finished', cancelled: 'Cancelled', void: 'Did not start', pending: 'Starting',
 };
-export const gameName = (m: Room['mode']) => (m === 'trading' ? 'Perps' : 'Picks');
+export const gameName = (m: Room['mode'], paper = false) => (m === 'trading' ? (paper ? 'Paper perps' : 'Perps') : 'Picks');
 
 export function Lobby({ wallet }: { wallet: WalletState }) {
   const [data, reload] = usePoll<{ rooms: Room[] }>('/api/arena/rooms', 15_000);
@@ -102,7 +102,7 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
               <button key={r.pda} id={`row-${r.pda}`} className={`grow-r${picked?.pda === r.pda ? ' sel' : ''}`} onClick={() => setSel(r.pda)} onDoubleClick={() => (location.hash = `#/room/${r.pda}`)}>
                 <span className="num">{r.status === 'open' && r.hostStart ? <span className="muted">Host starts</span> : r.status === 'open' ? startLabel(r.startTs) : r.status === 'live' ? <span className="live">Live</span> : startLabel(r.startTs)}</span>
                 <span className="g-name">{r.private && <Lock />}{r.title}{me && <span className="you">in</span>}</span>
-                <span className="muted">{gameName(r.mode)} · {r.rounds}×{len(r.roundSecs)}</span>
+                <span className="muted">{gameName(r.mode, r.paper)} · {r.rounds}×{len(r.roundSecs)}</span>
                 <span className="r num">{money(r.entry)}</span>
                 <span className="r num prize">{money(r.pot)}</span>
                 <span className="r num">{r.status === 'open' ? `${r.players.length}/${r.maxPlayers}` : `${alive}/${r.players.length}`}</span>
@@ -163,7 +163,7 @@ function Peek({ r, wallet, now }: { r: Room; wallet: WalletState; now: number })
 }
 
 function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose: () => void; onDone: (pda: string) => void }) {
-  const [f, setF] = useState({ title: '', mode: 'trading' as 'trading' | 'picks', entry: 10, maxPlayers: 9, roundMins: 30, rounds: 3, startInMins: 15, password: '', payout: 'top3' });
+  const [f, setF] = useState({ title: '', mode: 'trading' as 'trading' | 'picks', entry: 10, maxPlayers: 9, roundMins: 30, rounds: 3, startInMins: 15, password: '', payout: 'top3', paper: true });
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const lengths = f.mode === 'trading' ? [15, 30, 60, 240, 1440] : [60, 240, 720, 1440, 4320];
@@ -190,6 +190,14 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
               <button className={f.mode === 'picks' ? 'on' : ''} onClick={() => setF({ ...f, mode: 'picks', startInMins: f.startInMins === 0 ? 15 : f.startInMins })}>Polymarket picks</button>
             </div>
           </div>
+          {f.mode === 'trading' && (
+            <div className="fl span2"><span>Money</span>
+              <div className="seg">
+                <button className={f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: true })}>Paper: virtual $10,000 each</button>
+                <button className={!f.paper ? 'on' : ''} onClick={() => setF({ ...f, paper: false })}>Real: your own Phoenix account</button>
+              </div>
+            </div>
+          )}
           <label className="fl"><span>Buy-in, $</span><input className="num" type="number" min={1} max={1000} value={f.entry} onChange={num('entry')} /></label>
           <label className="fl"><span>Seats</span><input className="num" type="number" min={2} max={64} value={f.maxPlayers} onChange={num('maxPlayers')} /></label>
           <label className="fl"><span>Rounds</span><input className="num" type="number" min={1} max={10} value={f.rounds} onChange={num('rounds')} /></label>
@@ -204,7 +212,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
         </div>
         <p className="fnote">
           {f.mode === 'trading'
-            ? 'Each round, players are ranked by the return on their Phoenix perps over exactly that round: closed and open result, less fees and funding, against the most the account held. No trade in a round means out. The bottom half is out.'
+            ? f.paper ? 'Everyone gets a virtual $10,000 and trades perps here at Phoenix live prices, up to 10×. Each round, players are ranked by the change in their equity over that round. No trade in a round means out. The bottom half is out. Only the buy-in is real money.' : 'Each round, players are ranked by the return on their Phoenix perps over exactly that round: closed and open result, less fees and funding, against the most the account held. No trade in a round means out. The bottom half is out.'
             : 'Before each round, every player picks a side of a Polymarket market that ends inside it. A wrong pick or no pick means out. If everyone misses, everyone stays.'}
           {' '}With every seat taken the prize pool is <b className="num">{money(pool)}</b>.
         </p>

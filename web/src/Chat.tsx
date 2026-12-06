@@ -1,11 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { WalletState } from './wallet';
-import { api, post, short, signText, type Room } from './lib';
+import { api, post, readToken, saveToken, short, signIn as walletSignIn, type Room } from './lib';
 
 interface Msg { id: number; wallet: string; body: string; at_ms: number }
-const TOKEN = (w: string) => `arena.chat.${w}`;
-const readToken = (w: string) => { try { return localStorage.getItem(TOKEN(w)); } catch { return null; } };
-const saveToken = (w: string, t: string | null) => { try { t ? localStorage.setItem(TOKEN(w), t) : localStorage.removeItem(TOKEN(w)); } catch { /* private mode */ } };
 
 /** the room's table talk: anyone can read; to write, sign one plain message with the wallet (not a transaction) */
 export function Chat({ room, wallet }: { room: Room; wallet: WalletState }) {
@@ -42,10 +39,7 @@ export function Chat({ room, wallet }: { room: Room; wallet: WalletState }) {
     if (!wallet.pubkey) { wallet.connect(); return; }
     setBusy(true); setErr(null);
     try {
-      const { message } = await post<{ message: string }>('/api/arena/chat-auth/message', { wallet: wallet.pubkey });
-      const signature = await signText(wallet, message);
-      const { token } = await post<{ token: string }>('/api/arena/chat-auth/verify', { wallet: wallet.pubkey, signature });
-      saveToken(wallet.pubkey, token); setToken(token);
+      setToken(await walletSignIn(wallet));
     } catch (e) { setErr((e as Error).message); }
     setBusy(false);
   };

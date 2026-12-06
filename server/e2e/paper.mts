@@ -1,0 +1,26 @@
+// paper room: host starts it, two players trade virtual dollars, the live standings follow equity
+import { generateKeyPairSigner, signBytes, getTransactionDecoder, getBase64Encoder, getBase64EncodedWireTransaction, partiallySignTransaction } from '@solana/kit';
+const B = process.env.ARENA_URL ?? 'http://localhost:8790/api/arena';
+const req = async (p: string, b?: any, h: Record<string, string> = {}) => { const r = await fetch(B + p, b ? { method: 'POST', headers: { 'content-type': 'application/json', ...h }, body: JSON.stringify(b) } : {}); const j = await r.json(); if (!r.ok) throw new Error(p + ': ' + j.error); return j; };
+const sign = async (tx: string, s: any) => getBase64EncodedWireTransaction(await partiallySignTransaction([s.keyPair], getTransactionDecoder().decode(getBase64Encoder().encode(tx)) as any));
+const run = async (p: string, b: any, s: any) => { const { tx, room } = await req(p, b); await req('/send', { tx: await sign(tx, s), room: room ?? b.room }); return room; };
+const token = async (k: any) => { const m = await req('/chat-auth/message', { wallet: k.address }); const sig = Buffer.from(await signBytes(k.keyPair.privateKey, new TextEncoder().encode(m.message))).toString('base64'); return (await req('/chat-auth/verify', { wallet: k.address, signature: sig })).token; };
+const wait = (ms: number) => new Promise((s) => setTimeout(s, ms));
+const [A, Bw] = await Promise.all([generateKeyPairSigner(), generateKeyPairSigner()]);
+await req('/faucet', { wallet: A.address }); await wait(61_000); await req('/faucet', { wallet: Bw.address });
+const room = await run('/create', { title: 'Paper desk demo', mode: 'trading', paper: true, entry: 5, maxPlayers: 6, roundMins: 15, rounds: 2, startInMins: 0, payout: 'winner', wallet: A.address }, A);
+await run('/join', { wallet: A.address, room }, A);
+await run('/join', { wallet: Bw.address, room }, Bw);
+const [ta, tb] = [await token(A), await token(Bw)];
+await req('/paper/order', { room, symbol: 'SOL', side: 'buy', usd: 1000 }, { 'x-arena-token': ta }).then(() => console.log('BAD: traded before start'), (e) => console.log('before start ->', e.message));
+await run('/start', { wallet: A.address, room }, A);
+await wait(4000);
+console.log('A long SOL', (await req('/paper/order', { room, symbol: 'SOL', side: 'buy', usd: 20000 }, { 'x-arena-token': ta })).price);
+console.log('B short BTC', (await req('/paper/order', { room, symbol: 'BTC', side: 'sell', usd: 5000 }, { 'x-arena-token': tb })).price);
+await req('/paper/order', { room, symbol: 'ETH', side: 'buy', usd: 200000 }, { 'x-arena-token': ta }).then(() => console.log('BAD: over leverage'), (e) => console.log('over leverage ->', e.message));
+const half = await req('/paper/order', { room, symbol: 'SOL', side: 'sell', usd: 10000 }, { 'x-arena-token': ta });
+console.log('A after half close: cash', half.cash.toFixed(2), 'equity', half.equity.toFixed(2), 'pos', JSON.stringify(half.pos.map((p: any) => [p.symbol, +p.size.toFixed(4), p.entry])));
+await wait(8000);
+const v = await req('/rooms/' + room);
+console.log('status', v.status, 'paper', v.paper, 'live', JSON.stringify(v.live?.map((x: any) => [x.wallet.slice(0, 4), x.trades, +x.pct.toFixed(4), x.out, x.why])));
+console.log('room', room);
