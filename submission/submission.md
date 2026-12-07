@@ -13,7 +13,7 @@ Elimination trading rooms for perps and prediction markets: same buy-in, same ba
 
 ## Short description (the form's "About")
 
-Trading alone is quiet; Opposite turns it into a tournament. Players pay the same buy-in into an on-chain vault and trade Phoenix perps or live prediction markets, from 15-minute Bitcoin up/down scalps to games being played right now. Every round the bottom half by return is out, and the last ones standing are paid by an Anchor program: the resolver can rank players, but it can't touch the money. Rooms run in paper mode: the pot is real, but everyone trades the same virtual bankroll, so the win comes from skill, not wallet size. The demo is live on devnet with test dollars, where a whole game takes 20 minutes.
+Opposite is a trading competition on Solana. Everyone in a room pays the same buy-in into an on-chain vault and trades Phoenix perps or live prediction markets, from 15-minute Bitcoin up/down windows to games being played right now. Rooms run in two modes: real mode, where players trade their own money, and paper mode, where the pot is still real but everyone trades the same virtual balance, set by the room's creator from $5 to $1M. Every round the bottom half by PnL is out, and whoever is still standing at the end is paid by PnL by an Anchor program: the resolver can rank players, but it can't touch the money. The demo runs paper mode on devnet with test dollars, so a whole game takes 20 minutes and costs nothing.
 
 ## Long description (if there is room)
 
