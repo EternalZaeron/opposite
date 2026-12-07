@@ -13,13 +13,13 @@ Elimination trading rooms for perps and prediction markets: same buy-in, same ba
 
 ## Short description (the form's "About")
 
-Trading alone is quiet; Opposite turns it into a tournament. Players pay the same buy-in into an on-chain vault, get the same virtual bankroll, and trade Phoenix perps or live prediction markets, from 15-minute Bitcoin up/down scalps to games being played right now. Every round the bottom half by return is out, and the last ones standing are paid by an Anchor program: the resolver can rank players, but it can't touch the money. Live on devnet, where a whole game takes 20 minutes and every order is a Solana transaction the player signs.
+Trading alone is quiet; Opposite turns it into a tournament. Players pay the same buy-in into an on-chain vault, get the same virtual bankroll, and trade Phoenix perps or live prediction markets, from 15-minute Bitcoin up/down scalps to games being played right now. Every round the bottom half by return is out, and the last ones standing are paid by an Anchor program: the resolver can rank players, but it can't touch the money. Rooms run in paper mode: the pot is real, but everyone trades the same virtual bankroll, so the win comes from skill, not wallet size. The demo is live on devnet with test dollars, where a whole game takes 20 minutes.
 
 ## Long description (if there is room)
 
 Trading alone is quiet. Opposite turns perps and prediction markets into a room you play against other people.
 
-Everyone in a room pays the same buy-in into an on-chain vault and gets the same virtual bankroll. The room plays in rounds of 5 minutes to 7 days. In each round players trade, and when it ends they are ranked by return over that round: the bottom half is out, and so is anyone who didn't trade. Whoever is left at the end is paid by place — winner takes all, top 3, top 5 or an even split — and collects the prize from their own wallet.
+Everyone in a room pays the same buy-in into an on-chain vault and gets the same virtual bankroll: the pot is real money, the trading is paper, so nobody wins by having a bigger account. The room plays in rounds of 5 minutes to 7 days. In each round players trade, and when it ends they are ranked by return over that round: the bottom half is out, and so is anyone who didn't trade. Whoever is left at the end is paid by place — winner takes all, top 3, top 5 or an even split — and collects the prize from their own wallet.
 
 There are two kinds of room:
 - **Perps:** long or short Phoenix markets at the live price, with Phoenix's fees, leverage, liquidation, TP/SL and limit orders.

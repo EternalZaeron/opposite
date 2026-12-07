@@ -7,7 +7,8 @@
 
 ![Prediction room: Bitcoin up or down over 15 minutes, traded at the live order book](docs/prediction-desk.png)
 
-Everyone in a room pays the same buy-in into an on-chain vault and gets the same virtual bankroll. The room plays in
+Everyone in a room pays the same buy-in into an on-chain vault and gets the same virtual bankroll: the pot is real,
+the trading is paper, so it comes down to skill, not account size. The room plays in
 rounds. In each round players trade, either Phoenix perps or live prediction-market shares, and are ranked by return
 over that round. The bottom half is out, and so is anyone who didn't trade. Whoever is left at the end is paid by
 place from the vault, by a Solana program, and claims the prize from their own wallet.
@@ -15,7 +16,10 @@ place from the vault, by a Solana program, and claims the prize from their own w
 It is a game format, not a new market: the prices come from venues that already exist (Phoenix perps, live prediction
 markets). What Opposite adds is the room, the clock, the elimination and the payout.
 
-## Try it in five minutes (devnet, no real money)
+## Try it in five minutes
+
+The demo runs on Solana devnet with test dollars, so judges can play without spending anything. On mainnet the
+buy-in and the pot are USDC.
 
 1. Open https://opposite.pro and connect Phantom, Solflare or Backpack. Any network setting works: every transaction
    is a devnet transaction and the server pays the fee, so the wallet needs no SOL.
