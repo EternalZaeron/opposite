@@ -1043,7 +1043,8 @@ async function roomView(row0: RoomRow, viewer?: string, pickKey?: string) {
 const liveCache = new Map<string, { at: number; v: Score[] }>();
 async function liveTrading(row: RoomRow, k: number, alive: string[], t1: number) {
   const key = `${row.pda}:${k}`, hit = liveCache.get(key);
-  if (hit && Date.now() - hit.at < 30_000) return hit.v;
+  // demo rooms score from the database and cached quotes, so the standings can follow the desk closely
+  if (hit && Date.now() - hit.at < (row.paper ? 5_000 : 30_000)) return hit.v;
   const v = cutTrading(await scoreTrading(row, k, alive, t1)).map((x) => ({ ...x, why: x.out ? (x.trades ? 'Would be out now' : 'No trade yet') : x.trades ? x.why : 'No trade yet' }));
   liveCache.set(key, { at: Date.now(), v });
   return v;
