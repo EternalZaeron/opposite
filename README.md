@@ -19,7 +19,7 @@ markets). What Opposite adds is the room, the clock, the elimination and the pay
 2. Click **Add $100** next to your balance for test dollars (a devnet token; once every 10 minutes).
 3. In the lobby, join one of the house rooms: **Quick perps · 3 × 5 min** or **Crypto up or down · 3 × 5 min**. A new
    one is always about to start (winner takes all). If you are alone in it, a test player takes the other seat before
-   the start, so you   can play the whole game by yourself.
+   the start, so you can play the whole game by yourself.
 4. Perps room: open a long or short at the live Phoenix price with virtual $10,000, add TP/SL or a limit order. Every
    order is a devnet transaction you sign. A round in which you don't trade counts as a loss.
 5. Picks room: before each round, call Bitcoin, Ethereum, Solana or XRP up or down over exactly that 5-minute window,
