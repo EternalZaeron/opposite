@@ -100,7 +100,7 @@ function Actions({ r, wallet, now, reload }: { r: Room; wallet: WalletState; now
       ) : <span className="muted">Every seat is taken.</span>)}
       {isHost && r.status === 'open' && r.players.length < r.maxPlayers && <button className="btn ghost" disabled={!!busy} title="Devnet demo: fills a seat with a test player paid in test dollars" onClick={addBot}>{busy === 'bot' ? 'Adding…' : 'Add a test player'}</button>}
       {isHost && r.status === 'open' && <button className="btn gold" disabled={!!busy || r.players.length < 2} title={r.players.length < 2 ? 'Needs at least two players' : 'Start the first round now'} onClick={() => act('start', '/api/arena/start')}>{busy === 'start' ? 'Confirm in your wallet…' : r.players.length < 2 ? 'Start now · needs 2 players' : `Start now · ${r.players.length} players`}</button>}
-      {me && r.status === 'open' && <><span className="acts-note">{r.hostStart ? (isHost ? 'You’re registered. Start it when everyone is in.' : 'You’re registered. It starts when the host starts it.') : `You’re registered. It starts ${startLabel(r.startTs)}.`}</span><button className="btn ghost" disabled={!!busy} onClick={() => act('leave', '/api/arena/leave')}>{busy === 'leave' ? 'Confirm…' : 'Unregister'}</button></>}
+      {me && r.status === 'open' && <><span className="acts-note">{r.hostStart ? (isHost ? 'You’re registered. Start it when everyone is in.' : 'You’re registered. It starts when the host starts it.') : `You’re registered. It starts at ${startLabel(r.startTs)}.`}</span><button className="btn ghost" disabled={!!busy} onClick={() => act('leave', '/api/arena/leave')}>{busy === 'leave' ? 'Confirm…' : 'Unregister'}</button></>}
       {me && !me.alive && (r.status === 'ending' || r.status === 'settled') && myPlace < 0 && <span className="acts-note">You’re out of this room. The standings below show the round and why.</span>}
       {r.status === 'ending' && <span className="acts-note">The last round is done. Opposite is writing the winners to Solana; prizes can be collected once that lands.</span>}
       {me && r.status === 'live' && <span className="acts-note">{me.alive ? (r.mode === 'trading' ? (r.paper ? 'You’re in. Trade below before the round ends: no trade means out.' : 'You’re in. Trade on the Phoenix desk below before the round ends: only orders placed here count, and no trade means out.') : 'You’re in. Pick before the next round starts.') : 'You’re out of this room.'}</span>}
@@ -137,7 +137,7 @@ function Standings({ r, me }: { r: Room; me: string | null }) {
         return (
           <div key={p.wallet} className={`stand-r${o !== Infinity ? ' out' : ''}${p.wallet === me ? ' me' : ''}`}>
             <span className="num muted">{i + 1}</span>
-            <span className="num who">{short(p.wallet)}{p.wallet === me && <span className="you">you</span>}{p.bot && <span className="you">test</span>}{won >= 0 && <span className="medal">{place(won)} · {money(r.amounts[won] ?? 0)}</span>}</span>
+            <span className="num who"><span className="addr">{short(p.wallet)}</span>{p.wallet === me && <span className="you">you</span>}{p.bot && <span className="you">test</span>}{won >= 0 && <span className="medal">{place(won)} · {money(r.amounts[won] ?? 0)}</span>}</span>
             {cols.length ? cols.map((c, ci) => {
               const s = c.scores.get(p.wallet);
               if (!s || ci > o) return <span key={c.round} className="faint">–</span>;

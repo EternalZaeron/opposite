@@ -94,6 +94,61 @@ export const ataOf = async (owner: string) => pda([enc.encode(address(owner)), e
 // ---------------- transactions ----------------
 async function blockhash() { return (await rpc.getLatestBlockhash({ commitment: 'confirmed' }).send()).value; }
 
+/** a test player takes a seat: a fresh server key, given the entry in test dollars. It never trades or picks. */
+async function addBot(row: RoomRow) {
+  const bot = await generateKeyPairSigner();
+  db.prepare('INSERT INTO bots (room, wallet) VALUES (?, ?)').run(row.pda, bot.address);
+  try {
+    const r = await resolverKey(), mint = await arenaMint(), ata = await ataOf(bot.address);
+    await sendServer([
+      ix(ATA, [[r.address, AccountRole.WRITABLE_SIGNER], [ata, AccountRole.WRITABLE], [bot.address, AccountRole.READONLY], [mint, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY], [TOKEN, AccountRole.READONLY]], new Uint8Array([1])),
+      ix(TOKEN, [[mint, AccountRole.WRITABLE], [ata, AccountRole.WRITABLE], [r.address, AccountRole.READONLY_SIGNER]], u8s([7], u64(BigInt(Math.round(row.entry * 10 ** DECIMALS))))),
+    ]);
+    const roomA = address(row.pda), vault = await vaultPda(roomA), entry = await entryPda(roomA, bot.address);
+    const sig = await sendServer([ix(ARENA_PROGRAM, [
+      [r.address, AccountRole.WRITABLE_SIGNER], [bot.address, AccountRole.READONLY_SIGNER], [roomA, AccountRole.WRITABLE], [vault, AccountRole.WRITABLE], [ata, AccountRole.WRITABLE],
+      [entry, AccountRole.WRITABLE], [row.private ? r.address : ARENA_PROGRAM, row.private ? AccountRole.READONLY_SIGNER : AccountRole.READONLY], [TOKEN, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY],
+    ], disc('join'))], [bot]);
+    liveCache.clear();
+    return { signature: sig, wallet: bot.address };
+  } catch (e) { db.prepare('DELETE FROM bots WHERE room = ? AND wallet = ?').run(row.pda, bot.address); throw e; }
+}
+
+/**
+ * House rooms, so there is always a game about to start: when someone opens the lobby and no house room of a kind is
+ * waiting, one is created (3 rounds of 5 minutes, starting on the next 5-minute mark at least 4 minutes away). A house
+ * room whose only player is one person gets a test player just before the start, so one visitor can play a whole game.
+ */
+const HOUSE = [
+  { key: 'perps', title: 'Quick perps · 3 × 5 min', mode: 0, category: null as string | null },
+  { key: 'picks', title: 'Crypto up or down · 3 × 5 min', mode: 1, category: 'crypto' },
+];
+let houseBusy = false, houseAt = 0;
+async function ensureHouse() {
+  if (houseBusy || Date.now() - houseAt < 60_000) return;
+  houseBusy = true; houseAt = Date.now();
+  try {
+    const r = await resolverKey();
+    for (const h of HOUSE) {
+      const waiting = db.prepare('SELECT COUNT(*) n FROM rooms WHERE creator = ? AND mode = ? AND start_ts > ? AND settle_sig IS NULL').get(r.address, h.mode, now() + 60) as { n: number };
+      if (waiting.n > 0) continue;
+      const roundSecs = 300, rounds = 3, entry = 10, maxPlayers = 12, payout = [5000, 3000, 2000];
+      const startTs = Math.ceil((now() + 240) / 300) * 300, endTs = startTs + rounds * roundSecs;
+      const id = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
+      const roomA = await roomPda(r.address, id), mint = await arenaMint();
+      const args = u8s(u64(id), u64(BigInt(Math.round(entry * 10 ** DECIMALS))), u16(maxPlayers), [h.mode, 0], i64(startTs), i64(endTs), i64(h.mode === 1 ? 86400 : 3600), u32(payout.length), ...payout.map(u16));
+      db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms, host_start, paper, real_bets, markets, unlisted, pick_cat)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, 0, ?, 0, NULL, 0, ?)`).run(roomA, id.toString(), r.address, h.title, h.mode, entry, maxPlayers, startTs, roundSecs, rounds, endTs, Date.now(), h.mode === 0 ? 1 : 0, h.category);
+      try {
+        await sendServer([ix(ARENA_PROGRAM, [
+          [r.address, AccountRole.WRITABLE_SIGNER], [r.address, AccountRole.READONLY_SIGNER], [mint, AccountRole.READONLY], [roomA, AccountRole.WRITABLE],
+          [await vaultPda(roomA), AccountRole.WRITABLE], [TOKEN, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY],
+        ], u8s(disc('create_room'), args))]);
+      } catch (e) { db.prepare('DELETE FROM rooms WHERE pda = ?').run(roomA); console.warn('house room', h.key, (e as Error).message); }
+    }
+  } finally { houseBusy = false; }
+}
+
 /** a transaction paid by the resolver and signed by it (and `extra`); the players named as signers sign it in their wallet */
 async function build(ixs: ReturnType<typeof ix>[], extra: KeyPairSigner[] = []) {
   const r = await resolverKey();
@@ -676,6 +731,13 @@ async function tick() {
       try { const c = await chainState(w.pda, 60_000); if (!c.room && !c.entries.length) db.prepare('DELETE FROM rooms WHERE pda = ? AND settle_sig IS NULL').run(w.pda); } catch { /* next sweep */ }
     }
   }
+  for (const w of db.prepare('SELECT * FROM rooms WHERE creator = ? AND settle_sig IS NULL AND start_ts > ? AND start_ts <= ?').all((await resolverKey()).address, t, t + 75) as unknown as RoomRow[]) {
+    try {
+      const { entries } = await chainState(w.pda, 0);
+      const bots = (db.prepare('SELECT COUNT(*) n FROM bots WHERE room = ?').get(w.pda) as { n: number }).n;
+      if (entries.length === 1 && bots === 0) await addBot(w);
+    } catch (e) { console.warn('house bot', w.pda, (e as Error).message); }
+  }
   for (const w of db.prepare('SELECT * FROM rooms WHERE host_start = 1 AND settle_sig IS NULL AND start_ts > ?').all(t) as unknown as RoomRow[]) {
     try { syncStart(w, (await chainState(w.pda, 5000)).room); } catch { /* next tick */ }
   }
@@ -881,7 +943,9 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
     if (p === '/api/arena/rooms' && method === 'GET') {
       // the public list: no unlisted test rooms, and no real-money rooms while real money is off (they still open by link)
       const rows = db.prepare(`SELECT * FROM rooms WHERE created_ms > ? AND unlisted = 0 ${REAL_MODE ? '' : 'AND (paper = 1 OR (mode = 1 AND real_bets = 0))'} ORDER BY start_ts DESC LIMIT 60`).all(Date.now() - 14 * 86400_000) as unknown as RoomRow[];
-      const views = await Promise.all(rows.map((r) => roomView(r).catch(() => null)));
+      ensureHouse().catch((e) => console.warn('house', (e as Error).message));
+      const house = (await resolverKey()).address;
+      const views = await Promise.all(rows.map((r) => roomView(r).then((v) => (r.creator === house && r.start_ts <= now() && (v as any).players.filter((x: any) => !x.bot).length === 0 ? null : v)).catch(() => null)));
       return ok({ rooms: views.filter((v) => v && v.status !== 'pending') });
     }
     const one = /^\/api\/arena\/rooms\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(p);
@@ -1274,24 +1338,9 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       if (!chain || chain.cancelled || chain.settled || now() >= chain.startTs) return bad('This room has already started.');
       if (chain.players >= row.max_players) return bad('The room is full.');
       if (limited(`bot:${ipOf(req)}`, 12, 3_600_000)) return bad('Too many test players added in the last hour.', 429);
-      const bot = await generateKeyPairSigner();
       // the seat is reserved with no await in between, so parallel requests can't add a fourth
       if ((db.prepare('SELECT COUNT(*) n FROM bots WHERE room = ?').get(row.pda) as { n: number }).n >= 3) return bad('Three test players per room at most.');
-      db.prepare('INSERT INTO bots (room, wallet) VALUES (?, ?)').run(row.pda, bot.address);
-      try {
-      const r = await resolverKey(), mint = await arenaMint(), ata = await ataOf(bot.address);
-      await sendServer([
-        ix(ATA, [[r.address, AccountRole.WRITABLE_SIGNER], [ata, AccountRole.WRITABLE], [bot.address, AccountRole.READONLY], [mint, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY], [TOKEN, AccountRole.READONLY]], new Uint8Array([1])),
-        ix(TOKEN, [[mint, AccountRole.WRITABLE], [ata, AccountRole.WRITABLE], [r.address, AccountRole.READONLY_SIGNER]], u8s([7], u64(BigInt(Math.round(row.entry * 10 ** DECIMALS))))),
-      ]);
-      const roomA = address(row.pda), vault = await vaultPda(roomA), entry = await entryPda(roomA, bot.address);
-      const sig = await sendServer([ix(ARENA_PROGRAM, [
-        [r.address, AccountRole.WRITABLE_SIGNER], [bot.address, AccountRole.READONLY_SIGNER], [roomA, AccountRole.WRITABLE], [vault, AccountRole.WRITABLE], [ata, AccountRole.WRITABLE],
-        [entry, AccountRole.WRITABLE], [row.private ? r.address : ARENA_PROGRAM, row.private ? AccountRole.READONLY_SIGNER : AccountRole.READONLY], [TOKEN, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY],
-      ], disc('join'))], [bot]);
-      liveCache.clear();
-      return ok({ signature: sig, wallet: bot.address });
-      } catch (e) { db.prepare('DELETE FROM bots WHERE room = ? AND wallet = ?').run(row.pda, bot.address); throw e; }
+      return ok(await addBot(row));
     }
 
     if (p === '/api/arena/start') {

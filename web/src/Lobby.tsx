@@ -100,7 +100,7 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
             const alive = r.players.filter((p) => p.alive).length;
             const me = wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey);
             return (
-              <button key={r.pda} id={`row-${r.pda}`} className={`grow-r${picked?.pda === r.pda ? ' sel' : ''}`} onClick={() => setSel(r.pda)} onDoubleClick={() => (location.hash = `#/room/${r.pda}`)}>
+              <button key={r.pda} id={`row-${r.pda}`} className={`grow-r${picked?.pda === r.pda ? ' sel' : ''}`} onClick={() => (matchMedia('(max-width: 1180px)').matches ? (location.hash = `#/room/${r.pda}`) : setSel(r.pda))} onDoubleClick={() => (location.hash = `#/room/${r.pda}`)}>
                 <span className="num">{r.status === 'open' && r.hostStart ? <span className="muted">Host starts</span> : r.status === 'open' ? startLabel(r.startTs) : r.status === 'live' ? <span className="live">Live</span> : startLabel(r.startTs)}</span>
                 <span className="g-name">{r.private && <Lock />}{r.title}{me && <span className="you">in</span>}</span>
                 <span className="muted">{gameName(r.mode, r.paper, r.realBets)}{r.category ? ` · ${r.category === 'live' ? 'live sports' : r.category}` : ''} · {r.rounds}×{len(r.roundSecs)}</span>
@@ -241,7 +241,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
           <label className="fl"><span>Password</span><input type="password" autoComplete="new-password" placeholder="none: anyone with the link" value={f.password} onChange={(e) => setF({ ...f, password: e.target.value })} /></label>
           <div className="fl span2"><span>Payouts</span>
             <div className="payopts">
-              {PAYOUTS.map((p) => <button key={p.id} className={f.payout === p.id ? 'on' : ''} onClick={() => setF({ ...f, payout: p.id })}><b>{p.name}</b><span className="num">{p.note}</span></button>)}
+              {PAYOUTS.map((p) => <button key={p.id} className={f.payout === p.id ? 'on' : ''} onClick={() => setF({ ...f, payout: p.id })}><b>{p.name}</b><span className={/\d/.test(p.note) ? 'num' : undefined}>{p.note}</span></button>)}
             </div>
           </div>
         </div>
