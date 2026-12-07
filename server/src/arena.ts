@@ -132,7 +132,7 @@ async function ensureHouse() {
     for (const h of HOUSE) {
       const waiting = db.prepare('SELECT COUNT(*) n FROM rooms WHERE creator = ? AND mode = ? AND start_ts > ? AND settle_sig IS NULL').get(r.address, h.mode, now() + 60) as { n: number };
       if (waiting.n > 0) continue;
-      const roundSecs = 300, rounds = 3, entry = 10, maxPlayers = 12, payout = [5000, 3000, 2000];
+      const roundSecs = 300, rounds = 3, entry = 10, maxPlayers = 12, payout = [10000]; // winner takes all: a lone visitor against the test player takes the whole pot
       const startTs = Math.ceil((now() + 240) / 300) * 300, endTs = startTs + rounds * roundSecs;
       const id = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
       const roomA = await roomPda(r.address, id), mint = await arenaMint();
