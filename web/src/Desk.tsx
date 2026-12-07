@@ -126,7 +126,7 @@ function useReal(room: Room, wallet: WalletState, on: boolean): Engine {
   };
 }
 
-// ---------- the chart: the terminal's candles, with the live bar from Phoenix's socket ----------
+// ---------- the chart: Phoenix candles, with the live bar from Phoenix's socket ----------
 const TFS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
 type Tf = (typeof TFS)[number];
 const UP = '#3ecf8e', DOWN = '#ff6161';

@@ -8,10 +8,11 @@ export function useLiveCandle(symbol: string, tf: string): LiveBar | null {
   const [bar, setBar] = useState<LiveBar | null>(null);
   useEffect(() => {
     setBar(null);
-    let ws: WebSocket | null = null, alive = true, retry = 0, timer = 0;
+    let ws: WebSocket | null = null, alive = true, retry = 0, timer = 0, last = Date.now();
     const sub = { channel: 'candles', symbol, timeframe: tf };
     const open = () => {
       if (!alive) return;
+      last = Date.now();
       ws = new WebSocket(WS);
       ws.onopen = () => { retry = 0; ws!.send(JSON.stringify({ type: 'subscribe', subscription: sub })); };
       ws.onmessage = (e) => {
@@ -21,14 +22,16 @@ export function useLiveCandle(symbol: string, tf: string): LiveBar | null {
           const c = m.candle;
           const t0 = Number(c.time);
           const v = { t: t0 > 1e12 ? Math.floor(t0 / 1000) : t0, o: Number(c.markOpen), h: Number(c.markHigh), l: Number(c.markLow), c: Number(c.markClose) };
-          if (v.t > 0 && v.c > 0) setBar(v);
+          if (v.t > 0 && v.c > 0) { last = Date.now(); setBar(v); }
         } catch { /* not ours */ }
       };
-      // dropped: back off and reconnect; the 5-second poll keeps the chart going meanwhile
-      ws.onclose = () => { if (alive) timer = window.setTimeout(open, Math.min(30_000, 1000 * 2 ** retry++)); };
+      // dropped: forget the last bar so the page shows the 5-second poll's price instead of an old one, then reconnect
+      ws.onclose = () => { setBar(null); if (alive) timer = window.setTimeout(open, Math.min(30_000, 1000 * 2 ** retry++)); };
     };
     open();
-    return () => { alive = false; clearTimeout(timer); ws?.close(); };
+    // a socket can stay open and go quiet: after 10 s without a bar it is treated as dropped
+    const watch = window.setInterval(() => { if (ws && ws.readyState === WebSocket.OPEN && Date.now() - last > 10_000) ws.close(); }, 3000);
+    return () => { alive = false; clearTimeout(timer); clearInterval(watch); ws?.close(); };
   }, [symbol, tf]);
   return bar;
 }
