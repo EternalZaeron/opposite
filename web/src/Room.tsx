@@ -27,7 +27,7 @@ export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) 
         <a href="#/" className="back">Lobby</a>
         <div className="room-h">
           <div>
-            <div className="peek-game">{r.mode === 'trading' ? `${r.paper ? 'Demo perps · devnet' : 'Real perps · mainnet'} · ${!r.markets ? 'any Phoenix market' : r.markets.length === 1 ? `${r.markets[0]} only` : r.markets.join(', ')}` : r.realBets ? 'Prediction picks · real bets via Jupiter' : `${r.paper ? 'Prediction markets' : 'Prediction picks'} · ${r.category === 'live' ? 'live sports only' : r.category ? `${r.category} only` : 'any market'}`}{r.paper && r.bankroll ? ` · ${money(r.bankroll)} virtual balance` : ''}{r.private && <> · <Lock /> password</>}</div>
+            <div className="peek-game">{r.mode === 'trading' ? `${r.paper ? 'Demo perps · devnet' : 'Real perps · mainnet'} · ${!r.markets ? 'any Phoenix market' : r.markets.length === 1 ? `${r.markets[0]} only` : r.markets.join(', ')}` : r.realBets ? 'Prediction picks · real bets via Jupiter' : `${r.paper ? 'Prediction markets' : 'Prediction picks'} · ${r.category === 'live' ? 'live sports only' : r.category ? `${r.category} only` : 'any market'}`}{r.format === 'points' ? ' · points' : ''}{r.paper && r.bankroll ? ` · ${money(r.bankroll)} virtual balance` : ''}{r.private && <> · <Lock /> password</>}</div>
             <h1>{r.title}</h1>
           </div>
           {clockFor ? (
@@ -128,13 +128,18 @@ function Standings({ r, me }: { r: Room; me: string | null }) {
   }, [r]);
   if (!r.players.length) return <div className="empty">No one has registered yet. Send the invite link.</div>;
   const outAt = (w: string) => { const i = cols.findIndex((c) => !c.live && c.scores.get(w)?.out); return i < 0 ? Infinity : i; };
+  const pts = r.format === 'points';
+  // points so far, the live round included as it stands
+  const ptsOf = (w: string) => cols.reduce((t, c) => t + (c.scores.get(w)?.points ?? 0), 0);
+  const pnlOf = (w: string) => cols.reduce((t, c) => t + (c.scores.get(w)?.pct ?? 0), 0);
   const last = (w: string) => cols[cols.length - 1]?.scores.get(w);
   const rows = r.status === 'settled' && r.winners.length
     ? [...r.players].sort((a, b) => { const ia = r.winners.indexOf(a.wallet), ib = r.winners.indexOf(b.wallet); return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || outAt(b.wallet) - outAt(a.wallet); })
+    : pts ? [...r.players].sort((a, b) => ptsOf(b.wallet) - ptsOf(a.wallet) || pnlOf(b.wallet) - pnlOf(a.wallet))
     : [...r.players].sort((a, b) => outAt(b.wallet) - outAt(a.wallet) || (last(b.wallet)?.out ? 0 : 1) - (last(a.wallet)?.out ? 0 : 1) || (r.mode === 'trading' || r.paper ? (last(b.wallet)?.trades ? 1 : 0) - (last(a.wallet)?.trades ? 1 : 0) : 0) || (last(b.wallet)?.pct ?? 0) - (last(a.wallet)?.pct ?? 0));
   return (
-    <div className="stand" style={{ ['--cols' as string]: Math.max(1, cols.length) }}>
-      <div className="stand-r stand-h"><span>#</span><span>Player</span>{cols.length ? cols.map((c) => <span key={c.round}>Round {c.round + 1}{c.live && <span className="live">live</span>}</span>) : <span>Round 1</span>}</div>
+    <div className="stand" style={{ ['--cols' as string]: Math.max(1, cols.length) + (pts ? 1 : 0) }}>
+      <div className="stand-r stand-h"><span>#</span><span>Player</span>{cols.length ? cols.map((c) => <span key={c.round}>Round {c.round + 1}{c.live && <span className="live">live</span>}</span>) : <span>Round 1</span>}{pts && <span>Points</span>}</div>
       {rows.map((p, i) => {
         const o = outAt(p.wallet);
         const won = r.winners.indexOf(p.wallet);
@@ -147,6 +152,7 @@ function Standings({ r, me }: { r: Room; me: string | null }) {
               if (!s || ci > o) return <span key={c.round} className="faint">–</span>;
               return <span key={c.round} className={`cell${s.out ? ' cut' : ''}`}><Cell s={s} pnl={r.mode === 'trading' || r.paper} /></span>;
             }) : <span className="faint">{r.status === 'void' || r.status === 'cancelled' ? 'Did not start: everyone can take their buy-in back' : 'Waiting for the start'}</span>}
+            {pts && cols.length > 0 && <span className="cell"><b className="num">{ptsOf(p.wallet)}</b><small className="muted"> pts</small></span>}
           </div>
         );
       })}
@@ -158,7 +164,7 @@ function Cell({ s, pnl }: { s: Score; pnl: boolean }) {
   if (pnl) {
     if (!s.trades) return <span className="muted">{s.why ?? 'No trade'}</span>;
     const pct = Math.abs(s.pct ?? 0) < 0.005 ? 0 : s.pct ?? 0;
-    return <><b className={`num ${pct > 0 ? 'up' : pct < 0 ? 'down' : ''}`}>{pct > 0 ? '+' : ''}{pct.toFixed(2)}%</b><small className="num"> {s.trades} {s.trades === 1 ? 'trade' : 'trades'}{s.out ? ' · out' : ''}</small></>;
+    return <><b className={`num ${pct > 0 ? 'up' : pct < 0 ? 'down' : ''}`}>{pct > 0 ? '+' : ''}{pct.toFixed(2)}%</b><small className="num"> {s.points != null ? `${s.points} pts · ` : ''}{s.trades} {s.trades === 1 ? 'trade' : 'trades'}{s.out ? ' · out' : ''}</small></>;
   }
   if (!s.pick) return <span className="muted">{s.why ?? 'No pick'}</span>;
   const res = s.pick.result === 'won' ? 'right' : s.pick.result === 'lost' ? 'wrong' : s.pick.result === 'void' ? 'void' : 'waiting';
@@ -179,7 +185,7 @@ function Payouts({ r }: { r: Room }) {
           )) : <tr><td>Everyone left</td><td className="r muted">even split</td><td className="r num prize">{money(r.pot / Math.max(1, alive))} each</td>{r.status === 'settled' && <td />}</tr>}
         </tbody>
       </table>
-      <p className="pnote">{r.payout.length ? 'Places go to whoever lasted longest; between players who went out in the same round, the better score that round ranks higher. With fewer players than paid places, the table is cut and scaled back to 100%.' : 'The pot is split evenly between everyone still standing at the end.'} The table is fixed on-chain when the room is created.</p>
+      <p className="pnote">{r.format === 'points' ? 'Places go by points: every round, a point for each player beaten on P&L; a tie goes to the better P&L over the whole game.' : r.payout.length ? 'Places go to whoever lasted longest; between players who went out in the same round, the better score that round ranks higher. With fewer players than paid places, the table is cut and scaled back to 100%.' : 'The pot is split evenly between everyone still standing at the end.'} The table is fixed on-chain when the room is created.</p>
     </div>
   );
 }
@@ -198,15 +204,15 @@ function Structure({ r, now }: { r: Room; now: number }) {
             return (
               <tr key={i} className={cur ? 'cur' : now >= b ? 'done' : ''}>
                 <td className="num">{i + 1}{cur && <span className="live">now</span>}</td>{waiting ? <><td className="muted">{i === 0 ? 'At the start' : `+${len(i * r.roundSecs)}`}</td><td className="muted">+{len((i + 1) * r.roundSecs)}</td></> : <><td className="num">{startLabel(a)}</td><td className="num">{startLabel(b)}</td></>}
-                <td className="muted">{r.mode === 'trading' || r.paper ? 'No trade, then the bottom half by return' : 'Wrong pick or no pick'}</td>
+                <td className="muted">{r.format === 'points' ? 'Nobody: points by place' : r.mode === 'trading' || r.paper ? 'No trade, then the bottom half by return' : 'Wrong pick or no pick'}</td>
               </tr>
             );
           })}
         </tbody>
       </table>
       <p className="pnote">{r.mode === 'trading'
-        ? r.paper ? `Return = change in equity over the round (virtual ${money(r.bankroll)} each, open positions at Phoenix mark prices, less fees). No trade in the round means out, then the bottom half by return.` : 'Return = change in the wallet’s Phoenix PnL over the round (closed and open, less fees and funding), divided by the most the account held during the round, so money added mid-round can’t inflate it. If nobody traded, everyone stays.'
-        : r.paper ? `Return = change in equity over the round (virtual ${money(r.bankroll)} each, open shares at the order book’s mid price; a closed market pays $1 a share to the winning side). No trade in the round means out, then the bottom half by return.`
+        ? r.paper ? `Return = change in equity over the round (virtual ${money(r.bankroll)} each, open positions at Phoenix mark prices, less fees) ${r.format === 'points' ? 'Each trader gets a point for every player they beat on return; no trade, no points. Most points at the end wins, a tie goes to the better return over the whole game.' : 'No trade in the round means out, then the bottom half by return.'}` : 'Return = change in the wallet’s Phoenix PnL over the round (closed and open, less fees and funding), divided by the most the account held during the round, so money added mid-round can’t inflate it. If nobody traded, everyone stays.'
+        : r.paper ? `Return = change in equity over the round (virtual ${money(r.bankroll)} each, open shares at the order book’s mid price; a closed market pays $1 a share to the winning side) ${r.format === 'points' ? 'Each trader gets a point for every player they beat on return; no trade, no points. Most points at the end wins, a tie goes to the better return over the whole game.' : 'No trade in the round means out, then the bottom half by return.'}`
         : 'Picks lock when the round starts and stay hidden until then. A market resolved 50-50 counts as void: the pick stays. If everyone misses, everyone stays.'}</p>
     </div>
   );

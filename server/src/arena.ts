@@ -119,16 +119,16 @@ async function addBot(row: RoomRow) {
  * waiting, one is created on its round grid, `lead` seconds or more away. A house room whose only player is one person
  * gets a test player just before the start, so one visitor can play a whole game (the test player always ranks last).
  */
-interface HouseRoom { key: string; title: string; mode: 0 | 1; category: string | null; roundSecs: number; rounds: number; entry: number; seats: number; payout: number[]; bankroll: number; markets?: string[]; lead: number }
+interface HouseRoom { format?: 'points'; key: string; title: string; mode: 0 | 1; category: string | null; roundSecs: number; rounds: number; entry: number; seats: number; payout: number[]; bankroll: number; markets?: string[]; lead: number }
 const HOUSE: HouseRoom[] = [
   // the quick games: a whole game in about 20 minutes, winner takes all
   { key: 'perps', title: 'Quick perps · 3 × 5 min', mode: 0, category: null, roundSecs: 300, rounds: 3, entry: 10, seats: 12, payout: [10000], bankroll: 10_000, lead: 240 },
   { key: 'picks', title: 'Crypto up or down · 3 × 5 min', mode: 1, category: 'crypto', roundSecs: 300, rounds: 3, entry: 10, seats: 12, payout: [10000], bankroll: 10_000, lead: 240 },
   // longer rooms, so the lobby shows what else a room can be
-  { key: 'scalp15', title: 'Crypto 15-minute scalps · 4 × 15 min', mode: 1, category: 'crypto', roundSecs: 900, rounds: 4, entry: 25, seats: 16, payout: [5000, 3000, 2000], bankroll: 1_000, lead: 10800 },
+  { key: 'scalp15', format: 'points', title: 'Crypto 15-minute scalps · points · 4 × 15 min', mode: 1, category: 'crypto', roundSecs: 900, rounds: 4, entry: 25, seats: 16, payout: [5000, 3000, 2000], bankroll: 1_000, lead: 10800 },
   { key: 'live', title: 'Live sports · 2 × 1 hour', mode: 1, category: 'live', roundSecs: 3600, rounds: 2, entry: 10, seats: 20, payout: [5000, 3000, 2000], bankroll: 10_000, lead: 10800 },
   { key: 'sports', title: 'Sports league · 3 × 1 day', mode: 1, category: 'sports', roundSecs: 86400, rounds: 3, entry: 50, seats: 32, payout: [4000, 2500, 1500, 1200, 800], bankroll: 100_000, lead: 86400 },
-  { key: 'btcsol', title: 'BTC & SOL perps · 3 × 1 hour', mode: 0, category: null, roundSecs: 3600, rounds: 3, entry: 20, seats: 12, payout: [5000, 3000, 2000], bankroll: 10_000, markets: ['BTC', 'SOL'], lead: 21600 },
+  { key: 'btcsol', format: 'points', title: 'BTC & SOL perps · points · 3 × 1 hour', mode: 0, category: null, roundSecs: 3600, rounds: 3, entry: 20, seats: 12, payout: [5000, 3000, 2000], bankroll: 10_000, markets: ['BTC', 'SOL'], lead: 21600 },
   { key: 'whale', title: 'High roller perps · 5 × 4 hours', mode: 0, category: null, roundSecs: 14400, rounds: 5, entry: 100, seats: 9, payout: [5000, 3000, 2000], bankroll: 1_000_000, lead: 43200 },
   { key: 'micro', title: 'Micro perps · $25 bankroll · 3 × 30 min', mode: 0, category: null, roundSecs: 1800, rounds: 3, entry: 5, seats: 10, payout: [], bankroll: 25, lead: 21600 },
 ];
@@ -150,7 +150,7 @@ async function ensureHouse() {
       const args = u8s(u64(id), u64(BigInt(Math.round(entry * 10 ** DECIMALS))), u16(maxPlayers), [h.mode, 0], i64(startTs), i64(endTs), i64(h.mode === 1 ? 86400 : 3600), u32(payout.length), ...payout.map(u16));
       db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms, host_start, paper, real_bets, markets, unlisted, pick_cat)
         VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, 0, ?, 0, ?, 0, ?)`).run(roomA, id.toString(), r.address, h.title, h.mode, entry, maxPlayers, startTs, roundSecs, rounds, endTs, Date.now(), 1, h.markets ? JSON.stringify(h.markets) : null, h.category);
-      db.prepare('UPDATE rooms SET bankroll = ? WHERE pda = ?').run(h.bankroll, roomA);
+      db.prepare('UPDATE rooms SET bankroll = ?, format = ? WHERE pda = ?').run(h.bankroll, h.format ?? null, roomA);
       try {
         await sendServer([ix(ARENA_PROGRAM, [
           [r.address, AccountRole.WRITABLE_SIGNER], [r.address, AccountRole.READONLY_SIGNER], [mint, AccountRole.READONLY], [roomA, AccountRole.WRITABLE],
@@ -293,8 +293,10 @@ try { db.exec('ALTER TABLE paper_fills ADD COLUMN sig TEXT'); } catch { /* alrea
 try { db.exec('ALTER TABLE picks ADD COLUMN salt TEXT'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE rooms ADD COLUMN unlisted INTEGER NOT NULL DEFAULT 0'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE rooms ADD COLUMN pick_cat TEXT'); } catch { /* already there */ }
+// 'points': nobody is knocked out, every round gives points by place (null: the knockout format)
+try { db.exec('ALTER TABLE rooms ADD COLUMN format TEXT'); } catch { /* already there */ }
 db.exec('CREATE TABLE IF NOT EXISTS pick_keys (room TEXT NOT NULL, wallet TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (room, wallet))');
-interface RoomRow { bankroll: number | null; pick_cat: string | null; markets: string | null; real_bets: number; paper: number; host_start: number; pda: string; id: string; creator: string; title: string; mode: number; entry: number; max_players: number; private: number; pass: string | null; start_ts: number; round_secs: number; rounds: number; end_ts: number; created_ms: number; settle_sig: string | null; results_hash: string | null }
+interface RoomRow { format: string | null; bankroll: number | null; pick_cat: string | null; markets: string | null; real_bets: number; paper: number; host_start: number; pda: string; id: string; creator: string; title: string; mode: number; entry: number; max_players: number; private: number; pass: string | null; start_ts: number; round_secs: number; rounds: number; end_ts: number; created_ms: number; settle_sig: string | null; results_hash: string | null }
 /** real-money rooms (Phoenix perps on mainnet, Jupiter bets): off unless REAL_MODE=1 */
 const REAL_MODE = process.env.REAL_MODE === '1';
 const roomRow = (pda: string) => db.prepare('SELECT * FROM rooms WHERE pda = ?').get(pda) as RoomRow | undefined;
@@ -317,7 +319,7 @@ const ipOf = (req: { headers: Record<string, string | string[] | undefined>; soc
   String(req.headers['cf-connecting-ip'] ?? String(req.headers['x-forwarded-for'] ?? '').split(',').at(-1) ?? req.socket.remoteAddress ?? '').trim() || String(req.socket.remoteAddress ?? '');
 
 // ---------------- scoring ----------------
-export interface Score { failed?: boolean; wallet: string; out: boolean; why?: string; pnl?: number; base?: number; pct?: number; trades?: number; pick?: { market: string; title: string | null; isYes: boolean; result?: 'won' | 'lost' | 'void' | 'pending'; usd?: number | null; price?: number | null; sig?: string | null; payout?: number | null; salt?: string | null } }
+export interface Score { points?: number; failed?: boolean; wallet: string; out: boolean; why?: string; pnl?: number; base?: number; pct?: number; trades?: number; pick?: { market: string; title: string | null; isYes: boolean; result?: 'won' | 'lost' | 'void' | 'pending'; usd?: number | null; price?: number | null; sig?: string | null; payout?: number | null; salt?: string | null } }
 
 /** Phoenix times can come as seconds, milliseconds or ISO strings */
 const secs = (v: unknown) => { const n = typeof v === 'string' && !/^\d+$/.test(v) ? Date.parse(v) / 1000 : Number(v); return n > 1e11 ? n / 1000 : n; };
@@ -396,6 +398,16 @@ function cutTrading(s: Score[]): Score[] {
   const outSet = new Set(ranked.slice(Math.max(1, s.length - cut)).map((x) => x.wallet));
   return s.map((x) => (outSet.has(x.wallet) ? { ...x, out: true, why: x.trades ? 'Bottom half this round' : 'No trade this round' } : x));
 }
+
+/** the points format: nobody is out; a trader gets a point for every player they beat this round, no trade gets none */
+function pointsRound(s: Score[]): Score[] {
+  const ranked = [...s].sort((a, b) => (b.trades ? 1 : 0) - (a.trades ? 1 : 0) || (b.pct ?? 0) - (a.pct ?? 0) || (b.pnl ?? 0) - (a.pnl ?? 0) || (a.wallet < b.wallet ? -1 : 1));
+  return s.map((x) => {
+    const points = x.trades ? s.length - 1 - ranked.findIndex((y) => y.wallet === x.wallet) : 0;
+    return { ...x, out: false, points, why: x.trades ? undefined : 'No trade: no points' };
+  });
+}
+const cutFor = (room: RoomRow, s: Score[]) => (room.format === 'points' ? pointsRound(s) : cutTrading(s));
 
 const resCache = new Map<string, { at: number; v: { resolved: boolean; yesPays?: number } }>();
 async function resolution(marketId: string) {
@@ -908,7 +920,7 @@ async function tick() {
         if (room.paper && t >= r1 + 10) {
           const e = db.prepare('SELECT COUNT(*) n FROM equity WHERE room = ? AND round = ? AND end_eq IS NOT NULL').get(room.pda, k) as { n: number };
           if (e.n > 0 || t > r1 + 600) {
-            const s = cutTrading(await scorePaper(room, k, alive, true));
+            const s = cutFor(room, await scorePaper(room, k, alive, true));
             db.prepare('INSERT OR REPLACE INTO rounds (room, round, json) VALUES (?, ?, ?)').run(room.pda, k, JSON.stringify(s));
           }
         } else if (!room.paper && t >= r1 + 90) { // a minute and a half for Phoenix's minute buckets to close
@@ -916,7 +928,7 @@ async function tick() {
             const raw = await scoreTrading(room, k, alive, r1);
             // Phoenix didn't answer for someone: try again next tick rather than knock them out (after an hour, they stay)
             if (raw.some((x) => x.failed) && t < r1 + 3600) continue;
-            const s = cutTrading(raw.filter((x) => !x.failed)).concat(raw.filter((x) => x.failed));
+            const s = cutFor(room, raw.filter((x) => !x.failed)).concat(raw.filter((x) => x.failed));
             db.prepare('INSERT OR REPLACE INTO rounds (room, round, json) VALUES (?, ?, ?)').run(room.pda, k, JSON.stringify(s));
           } else {
             const { s, done: finished } = await scorePicks(room, k, alive);
@@ -943,6 +955,11 @@ export function standings(players: string[], rounds: { scores: Score[] }[]): str
   const scoreIn = (w: string, i: number) => { const x = rounds[Math.min(i, rounds.length - 1)]?.scores.find((y) => y.wallet === w); return (x?.trades ? 1e9 : 0) + (x?.pct ?? 0) + (x?.pick?.result === 'won' ? 1 : 0); };
   // a tie inside a round goes to the better result over the whole room: summed returns, or what the bets would have paid
   const total = (w: string) => rounds.reduce((t, r) => { const x = r.scores.find((y) => y.wallet === w); return t + (x?.pct ?? 0) + (x?.pick?.payout != null && x.pick.usd ? x.pick.payout - x.pick.usd : 0); }, 0);
+  // the points format: most points over all rounds, then the better result over the whole room
+  if (rounds.some((r) => r.scores.some((x) => x.points != null))) {
+    const pts = (w: string) => rounds.reduce((t, r) => t + (r.scores.find((y) => y.wallet === w)?.points ?? 0), 0);
+    return [...players].sort((a, b) => pts(b) - pts(a) || total(b) - total(a) || (a < b ? -1 : 1));
+  }
   return [...players].sort((a, b) => {
     const oa = outAt(a), ob = outAt(b);
     if (oa !== ob) return ob - oa;
@@ -1023,7 +1040,7 @@ async function roomView(row0: RoomRow, viewer?: string, pickKey?: string) {
   const r0 = row.start_ts + k * row.round_secs, r1 = r0 + row.round_secs;
   let live: Score[] | null = null;
   if (chain && !chain.settled && k < row.rounds && alive.length > 1 && t >= r0 && (row.mode === 1 || t < r1 + 600)) {
-    live = row.paper || row.mode === 0 ? (row.paper ? cutTrading(await scorePaper(row, k, alive, t >= r1)).map((x) => ({ ...x, why: x.out ? (x.trades ? 'Would be out now' : 'No trade yet') : x.trades ? x.why : 'No trade yet' })) : await liveTrading(row, k, alive, Math.min(t, r1))) : (await scorePicks(row, k, alive)).s;
+    live = row.paper || row.mode === 0 ? (row.paper ? cutFor(row, await scorePaper(row, k, alive, t >= r1)).map((x) => ({ ...x, why: x.out ? (x.trades ? 'Would be out now' : 'No trade yet') : x.trades ? x.why : 'No trade yet' })) : await liveTrading(row, k, alive, Math.min(t, r1))) : (await scorePicks(row, k, alive)).s;
   }
   // picks stay hidden until the round they are for has started
   const myPick = viewer && pickKey && (db.prepare('SELECT key FROM pick_keys WHERE room = ? AND wallet = ?').get(row.pda, viewer) as { key: string } | undefined)?.key === pickKey ? (db.prepare('SELECT market, is_yes, title, usd, price, bet_sig FROM picks WHERE room = ? AND round = ? AND wallet = ?').get(row.pda, pickRound(row), viewer) as any) : null;
@@ -1033,7 +1050,7 @@ async function roomView(row0: RoomRow, viewer?: string, pickKey?: string) {
   const c0 = row.start_ts + kc * row.round_secs;
   return {
     pda: row.pda, title: row.title, mode: row.mode === 0 ? 'trading' : 'picks', entry: row.entry, maxPlayers: row.max_players, private: !!row.private,
-    startTs: row.start_ts, hostStart: !!row.host_start, paper: !!row.paper, bankroll: row.bankroll ?? PAPER_START, realBets: !!row.real_bets, markets: roomMarkets(row), category: row.pick_cat, roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
+    startTs: row.start_ts, hostStart: !!row.host_start, paper: !!row.paper, bankroll: row.bankroll ?? PAPER_START, format: row.format === 'points' ? 'points' : 'knockout', realBets: !!row.real_bets, markets: roomMarkets(row), category: row.pick_cat, roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
     players: entries.map((e) => ({ wallet: e.player, claimed: e.claimed, alive: alive.includes(e.player), ...(db.prepare('SELECT 1 FROM bots WHERE room = ? AND wallet = ?').get(row.pda, e.player) ? { bot: true } : {}) })),
     pot: chain ? chain.entryFee * chain.players : 0, round: t >= row.end_ts ? Math.min(k, row.rounds) : kc, roundStart: c0, roundEnd: c0 + row.round_secs,
     results: rounds, live, winners: chain?.winners ?? [], amounts: chain?.amounts ?? [], payout: chain?.payout ?? [], settleDeadline: chain?.settleDeadline ?? null,
@@ -1045,7 +1062,7 @@ async function liveTrading(row: RoomRow, k: number, alive: string[], t1: number)
   const key = `${row.pda}:${k}`, hit = liveCache.get(key);
   // demo rooms score from the database and cached quotes, so the standings can follow the desk closely
   if (hit && Date.now() - hit.at < (row.paper ? 5_000 : 30_000)) return hit.v;
-  const v = cutTrading(await scoreTrading(row, k, alive, t1)).map((x) => ({ ...x, why: x.out ? (x.trades ? 'Would be out now' : 'No trade yet') : x.trades ? x.why : 'No trade yet' }));
+  const v = cutFor(row, await scoreTrading(row, k, alive, t1)).map((x) => ({ ...x, why: x.out ? (x.trades ? 'Would be out now' : 'No trade yet') : x.trades ? x.why : 'No trade yet' }));
   liveCache.set(key, { at: Date.now(), v });
   return v;
 }
@@ -1494,6 +1511,9 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const grid = mode === 1 ? (roundSecs <= 3600 && 3600 % roundSecs === 0 ? roundSecs : roundSecs % 3600 === 0 ? 3600 : 0) : 0;
       const rawStart = now() + (hostStart ? 86400 : Math.round(Number(b.startInMins) * 60));
       const startTs = grid ? Math.ceil(rawStart / grid) * grid : rawStart;
+      const format = b.format === 'points' ? 'points' : null;
+      if (format && mode === 1 && !paper) return bad('Points are for perps rooms and prediction-market rooms.');
+      if (format && String(b.payout) === 'even') return bad('With points everyone plays to the end, so an even split would pay everyone: pick a payout table.');
       if (String(b.payout) === 'even' && maxPlayers > 14) return bad('An even split pays at most 14 players: pick a payout table for bigger rooms.');
       if (!(entry >= 1 && entry <= 1000)) return bad('Entry must be between 1 and 1,000 test dollars.');
       if (!(maxPlayers >= 2 && maxPlayers <= 64)) return bad('A room takes 2 to 64 players.');
@@ -1519,7 +1539,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       ], u8s(disc('create_room'), args))]);
       db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms, host_start, paper, real_bets, markets, unlisted, pick_cat)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(roomA, id.toString(), b.wallet, title, mode, entry, maxPlayers, pass ? 1 : 0, pass ? hashPass(pass) : null, startTs, roundSecs, rounds, endTs, Date.now(), hostStart ? 1 : 0, paper ? 1 : 0, realBets ? 1 : 0, marketsJson, b.unlisted === true ? 1 : 0, pickCat);
-      db.prepare('UPDATE rooms SET bankroll = ? WHERE pda = ?').run(bankroll, roomA);
+      db.prepare('UPDATE rooms SET bankroll = ?, format = ? WHERE pda = ?').run(bankroll, format, roomA);
       return ok({ tx, room: roomA });
     }
 

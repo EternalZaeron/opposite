@@ -2,11 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { VersionedTransaction } from '@solana/web3.js';
 import type { WalletState } from './wallet';
 
-export interface Score { wallet: string; out: boolean; why?: string; pnl?: number; base?: number; pct?: number; trades?: number; pick?: { market: string; title: string | null; isYes: boolean; result?: 'won' | 'lost' | 'void' | 'pending'; usd?: number | null; price?: number | null; sig?: string | null; payout?: number | null } }
+export interface Score { points?: number; wallet: string; out: boolean; why?: string; pnl?: number; base?: number; pct?: number; trades?: number; pick?: { market: string; title: string | null; isYes: boolean; result?: 'won' | 'lost' | 'void' | 'pending'; usd?: number | null; price?: number | null; sig?: string | null; payout?: number | null } }
 export type Status = 'open' | 'live' | 'ending' | 'settled' | 'cancelled' | 'void' | 'pending';
 export interface Room {
   pda: string; title: string; mode: 'trading' | 'picks'; entry: number; maxPlayers: number; private: boolean;
-  startTs: number; hostStart: boolean; paper: boolean; bankroll: number; realBets: boolean; markets: string[] | null; category: 'crypto' | 'sports' | 'live' | null; roundSecs: number; rounds: number; endTs: number; creator: string; status: Status;
+  startTs: number; hostStart: boolean; paper: boolean; bankroll: number; format: 'knockout' | 'points'; realBets: boolean; markets: string[] | null; category: 'crypto' | 'sports' | 'live' | null; roundSecs: number; rounds: number; endTs: number; creator: string; status: Status;
   players: { wallet: string; claimed: boolean; alive: boolean; bot?: boolean }[]; pot: number; round: number; roundStart: number; roundEnd: number;
   results: { round: number; scores: Score[] }[]; live: Score[] | null; winners: string[]; amounts: number[]; payout: number[];
   settleDeadline: number | null; settleSig: string | null; resultsHash: string | null; myPick: { market: string; isYes: boolean; title: string; usd: number | null; price: number | null; sig: string | null } | null;
