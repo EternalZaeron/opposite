@@ -109,6 +109,20 @@ export function startUpDown() {
   loop();
 }
 export const pmMarket = (id: string) => markets.get(id) ?? updown.get(id);
+/** Polymarket publishes an up/down window's price to beat (Chainlink at the open) shortly after it opens: ask for it at most every 10 s */
+const ptbAsked = new Map<string, number>();
+export async function pmPriceToBeat(m: PmMarket): Promise<number | undefined> {
+  if (m.priceToBeat != null) return m.priceToBeat;
+  const n = /^POLY-(\d+)$/.exec(m.marketId)?.[1];
+  if (!n || Date.now() - (ptbAsked.get(m.marketId) ?? 0) < 10_000) return undefined;
+  ptbAsked.set(m.marketId, Date.now());
+  if (ptbAsked.size > 5000) ptbAsked.clear();
+  const r = await fetch(`${GAMMA}/markets?id=${n}`, { signal: AbortSignal.timeout(6000) }).catch(() => null);
+  const g: any = r?.ok ? (await r.json().catch(() => null))?.[0] : null;
+  const v = Number(g?.events?.[0]?.eventMetadata?.priceToBeat);
+  if (v > 0) m.priceToBeat = v;
+  return m.priceToBeat;
+}
 /** the live price of the first outcome (0..1) straight from Polymarket; null when it can't be read or the market is closed */
 export async function pmLivePrice(id: string): Promise<number | null> {
   const n = /^POLY-(\d+)$/.exec(id)?.[1];

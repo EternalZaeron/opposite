@@ -28,7 +28,7 @@ import {
   pipe, createTransactionMessage, setTransactionMessageFeePayer, setTransactionMessageLifetimeUsingBlockhash, appendTransactionMessageInstructions,
   compileTransaction, partiallySignTransaction, getBase64EncodedWireTransaction, AccountRole, type Address, type KeyPairSigner,
 } from '@solana/kit';
-import { phoenixFills, pmLivePrice, pmMarket, pmMarkets, pmQuotes, pmHistory, type PmMarket } from './sources.ts';
+import { phoenixFills, pmLivePrice, pmMarket, pmMarkets, pmQuotes, pmHistory, pmPriceToBeat, type PmMarket } from './sources.ts';
 /** a picks room's markets: any, or only one kind (live = sports games already being played) */
 const catOk = (row: { pick_cat: string | null }, m: PmMarket) => !row.pick_cat || m.kinds.includes(row.pick_cat as PmMarket['kinds'][number]);
 const CAT_NAME: Record<string, string> = { crypto: 'crypto', sports: 'sports', live: 'live sports' };
@@ -470,12 +470,6 @@ export async function deskMarkets(): Promise<DeskMarket[]> {
   return list;
 }
 const candleCache = new Map<string, { at: number; d: unknown }>();
-/** an up/down window's opening price from the Phoenix one-minute candle, until Polymarket publishes its own */
-async function openAt(coin: string, start?: number): Promise<number | null> {
-  if (!start || start > now() || !['BTC', 'ETH', 'SOL'].includes(coin)) return null;
-  const d = (await candles(coin, '1m').catch(() => [])) as { t: number; o: number }[];
-  return d.find((c) => c.t === Math.floor(start / 60) * 60)?.o ?? null;
-}
 async function candles(symbol: string, tf: string) {
   const key = symbol + tf, hit = candleCache.get(key);
   if (hit && Date.now() - hit.at < 4000) return hit.d;
@@ -1134,11 +1128,10 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const uni = predUniverse(row);
       const q = await predQuotesShared(row.pda, uni.flatMap((m) => m.tokens!));
       const side = (tok: string) => { const x = q.get(tok); return x ? { bid: x.bid, ask: x.ask } : null; };
-      const spots = new Map((await deskMarkets().catch(() => [])).map((x) => [x.symbol, x.mark]));
-      const ptbs = new Map<string, number | null>();
-      for (const m of uni) if (m.coin) ptbs.set(m.marketId, m.priceToBeat ?? (await openAt(m.coin, m.startTime)));
+      // the price to beat only ever comes from Polymarket (its Chainlink opening price), never from another feed
+      await Promise.all(uni.filter((m) => m.coin && m.priceToBeat == null && (m.startTime ?? Infinity) <= now()).map((m) => pmPriceToBeat(m)));
       const markets = uni.map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, icon: m.icon ?? null, closeTime: m.closeTime, startTime: m.startTime ?? null, volume: m.volume,
-        coin: m.coin ?? null, span: m.span ?? null, priceToBeat: ptbs.get(m.marketId) ?? null, spot: m.coin ? spots.get(m.coin) ?? null : null,
+        coin: m.coin ?? null, span: m.span ?? null, priceToBeat: m.priceToBeat ?? null,
         outcomes: [{ label: m.yesLabel ?? 'Yes', token: m.tokens![0], ...side(m.tokens![0]) }, { label: m.noLabel ?? 'No', token: m.tokens![1], ...side(m.tokens![1]) }] }));
       const w = url.searchParams.get('wallet');
       const start = startOf(row.pda);

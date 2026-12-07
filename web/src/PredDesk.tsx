@@ -9,7 +9,7 @@ interface Outcome { label: string; token: string; bid?: number; ask?: number }
 interface PMarket {
   marketId: string; event: string; title: string; icon: string | null; closeTime: number; startTime: number | null; volume: number; outcomes: [Outcome, Outcome];
   /** up/down markets: the coin, window length, opening price and the coin's price now */
-  coin: string | null; span: string | null; priceToBeat: number | null; spot: number | null;
+  coin: string | null; span: string | null; priceToBeat: number | null;
 }
 interface PPos { symbol: string; market: string; outcome: 0 | 1; event: string; title: string; label: string; closeTime: number; shares: number; avg: number; mark: number; value: number; pnl: number; bid: number | null }
 interface PFill { symbol: string; size: number; price: number; at_ms: number; kind: string; sig: string | null; label?: string; title?: string }
@@ -20,7 +20,6 @@ const COINS = ['BTC', 'ETH', 'SOL', 'XRP'];
 const COIN_NAME: Record<string, string> = { BTC: 'Bitcoin', ETH: 'Ethereum', SOL: 'Solana', XRP: 'XRP' };
 const SPANS = ['5 min', '15 min', '1 hour', '4 hours'];
 const SPAN_SHORT: Record<string, string> = { '5 min': '5m', '15 min': '15m', '1 hour': '1h', '4 hours': '4h' };
-const CHARTED = ['BTC', 'ETH', 'SOL'];
 
 const cents = (x?: number | null) => (x == null ? '—' : `${(x * 100).toFixed(x < 0.1 || x > 0.9 ? 1 : 0)}¢`);
 const signed = (x: number) => `${x >= 0 ? '+' : '−'}${money(Math.abs(x))}`;
@@ -90,7 +89,6 @@ export function PredDesk({ room, wallet }: { room: Room; wallet: WalletState }) 
   const hasWindows = windows.size > 0;
   const ends = m ? Math.max(0, Math.round(m.closeTime / 1000) - now) : 0;
   const opens = m?.startTime && m.startTime > now ? m.startTime - now : 0;
-  const diff = m?.spot != null && m.priceToBeat != null ? m.spot - m.priceToBeat : null;
   const found = others.filter((x) => !q || nameOf(x).toLowerCase().includes(q.toLowerCase())).slice(0, 80);
 
   return (
@@ -146,8 +144,7 @@ export function PredDesk({ room, wallet }: { room: Room; wallet: WalletState }) 
           </div>
           {m.coin && (
             <>
-              <div className="pd-hstat"><span>Price to beat</span><b className="num">{m.priceToBeat != null ? usd(m.priceToBeat) : opens ? 'at the open' : '—'}</b></div>
-              <div className="pd-hstat"><span>{m.coin} now</span><b className={`num ${diff == null ? '' : diff >= 0 ? 'up' : 'down'}`}>{m.spot != null ? usd(m.spot) : '—'}{diff != null && <small> {diff >= 0 ? '▲' : '▼'} {usd(Math.abs(diff), m.spot ?? 1)}</small>}</b></div>
+              <div className="pd-hstat"><span>Price to beat</span><b className="num">{m.priceToBeat != null ? usd(m.priceToBeat) : <span className="faint">{opens ? 'Set at the open' : 'Coming from the market'}</span>}</b></div>
             </>
           )}
           <div className="pd-clock"><span>{opens ? 'Opens in' : 'Ends in'}</span><b className="num">{clock(opens || ends)}</b></div>
@@ -231,20 +228,17 @@ export function PredDesk({ room, wallet }: { room: Room; wallet: WalletState }) 
   );
 }
 
-/** up/down windows chart the coin itself against the price to beat; everything else charts the outcome's chance */
+/** the outcome's chance, straight from the market's own order book: the same numbers the trade fills at */
 function PriceChart({ market, outcome }: { market: PMarket; outcome: 0 | 1 }) {
-  const coinChart = !!market.coin && CHARTED.includes(market.coin);
-  const [view, setView] = useState<'price' | 'chance'>(coinChart ? 'price' : 'chance');
-  useEffect(() => setView(coinChart ? 'price' : 'chance'), [coinChart, market.coin]);
   const o = market.outcomes[outcome];
   const mid = o.bid != null && o.ask != null ? (o.bid + o.ask) / 2 : null;
   return (
     <div className="dk-chart pd-chart">
       <div className="pd-chead">
-        <div className="pd-big num">{mid != null ? `${Math.round(mid * 100)}%` : '—'}<span> chance of {o.label}</span></div>
-        {coinChart && <div className="pd-seg sm"><button className={view === 'price' ? 'on' : ''} onClick={() => setView('price')}>{market.coin} price</button><button className={view === 'chance' ? 'on' : ''} onClick={() => setView('chance')}>Chance</button></div>}
+        <div className="pd-big num" style={{ color: outcome === 0 ? UP : DOWN }}>{mid != null ? `${Math.round(mid * 100)}%` : '—'}<span> chance of {o.label}</span></div>
+        <span className="faint pd-src">Bid {cents(o.bid)} · Ask {cents(o.ask)}</span>
       </div>
-      {view === 'price' && coinChart ? <CoinChart market={market} /> : <ChanceChart market={market} outcome={outcome} />}
+      <ChanceChart market={market} outcome={outcome} />
     </div>
   );
 }
@@ -259,52 +253,19 @@ function useLineChart(fmt: (x: number) => string, color: string) {
       layout: { background: { color: 'transparent' }, textColor: '#7d858e', fontFamily: 'GeistMono, monospace', fontSize: 11 },
       grid: { vertLines: { visible: false }, horzLines: { color: 'rgba(255,255,255,.045)' } },
       rightPriceScale: { borderVisible: false, scaleMargins: { top: 0.15, bottom: 0.1 } },
-      timeScale: { borderVisible: false, timeVisible: true, secondsVisible: false, rightOffset: 6, tickMarkFormatter: (t: number) => localHm(t) },
+      timeScale: { borderVisible: false, timeVisible: true, secondsVisible: true, rightOffset: 6, tickMarkFormatter: (t: number, type: number) => (type === 4 ? new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : localHm(t)) },
       crosshair: { horzLine: { color: '#55555a', labelBackgroundColor: '#262b31' }, vertLine: { color: '#55555a', labelBackgroundColor: '#262b31' } },
       handleScroll: false, handleScale: false,
       localization: { timeFormatter: (t: number) => localHm(t) },
       autoSize: true,
     });
-    line.current = c.addAreaSeries({ lineWidth: 2, lineColor: color, topColor: `${color}30`, bottomColor: `${color}00`, priceLineVisible: false, lastValueVisible: true, priceFormat: { type: 'custom', formatter: fmt, minMove: 0.0001 } });
+    line.current = c.addAreaSeries({ lineWidth: 2, lineColor: color, topColor: `${color}30`, bottomColor: `${color}00`, priceLineVisible: false, lastValueVisible: true, priceFormat: { type: 'custom', formatter: fmt, minMove: 0.01 } });
     chart.current = c;
     return () => { c.remove(); chart.current = null; line.current = null; };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
   return { el, chart, line };
 }
 
-/** the coin's one-minute price since shortly before the window opened, with the price to beat as a dashed line */
-function CoinChart({ market }: { market: PMarket }) {
-  const coin = market.coin!;
-  const [d] = usePoll<{ symbol: string; candles: { t: number; c: number }[] }>(`/api/arena/candles?symbol=${coin}&tf=1m`, 15_000);
-  const { el, chart, line } = useLineChart((x) => (x >= 1000 ? `$${Math.round(x).toLocaleString('en-US')}` : usd(x)), '#c4c9cf');
-  const target = useRef<IPriceLine | null>(null);
-  const last = useRef(0);
-  const from = (market.startTime ?? Date.now() / 1000) - Math.max(15 * 60, (market.closeTime / 1000 - (market.startTime ?? 0)));
-  useEffect(() => { line.current?.setData([]); last.current = 0; }, [coin, market.marketId]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    const s = line.current;
-    if (!s || !d || d.symbol !== coin) return;
-    const pts = d.candles.filter((k) => k.t >= from).map((k) => ({ time: k.t as UTCTimestamp, value: k.c }));
-    if (!pts.length) return;
-    s.setData(pts);
-    last.current = pts[pts.length - 1].time;
-    chart.current?.timeScale().fitContent();
-  }, [d, coin, from]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    const s = line.current;
-    if (!s || market.spot == null || !last.current) return;
-    const t = Math.floor(Date.now() / 60_000) * 60;
-    if (t < last.current) return;
-    try { s.update({ time: t as UTCTimestamp, value: market.spot }); last.current = t; } catch { /* older */ }
-  }, [market.spot]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    const s = line.current;
-    if (!s) return;
-    if (target.current) { s.removePriceLine(target.current); target.current = null; }
-    if (market.priceToBeat != null) target.current = s.createPriceLine({ price: market.priceToBeat, color: '#7d858e', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'Price to beat' });
-  }, [market.priceToBeat, market.marketId]); // eslint-disable-line react-hooks/exhaustive-deps
-  return <div className="dk-canvas" ref={el} />;
-}
 
 /** the outcome's chance over time (one point a minute), with the live mid added as it moves */
 function ChanceChart({ market, outcome }: { market: PMarket; outcome: 0 | 1 }) {
