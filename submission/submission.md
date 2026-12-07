@@ -9,7 +9,7 @@ Elimination trading rooms for perps and prediction markets: same buy-in, same ba
 ## Links
 - Live demo (devnet): https://opposite.pro
 - Demo video: https://youtu.be/73v7mTpDeAU
-- Code: <repository link, if published>
+- Code: https://github.com/EternalZaeron/opposite
 
 ## Short description (the form's "About")
 
