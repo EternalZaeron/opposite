@@ -7,14 +7,19 @@
 
 ![Prediction room: Bitcoin up or down over 15 minutes, traded at the live order book](docs/prediction-desk.png)
 
-Everyone in a room pays the same buy-in into an on-chain vault and gets the same virtual bankroll: the pot is real,
-the trading is paper, so it comes down to skill, not account size. The room plays in
-rounds. In each round players trade, either Phoenix perps or live prediction-market shares, and are ranked by return
-over that round. The bottom half is out, and so is anyone who didn't trade. Whoever is left at the end is paid by
-place from the vault, by a Solana program, and claims the prize from their own wallet.
+Everyone in a room pays the same buy-in into an on-chain vault, then trades with their own money: Phoenix perps from
+their own Phoenix account, or prediction-market bets through Jupiter, every order signed in their own wallet. The room
+plays in rounds; in each round players are ranked by return, the bottom half is out, and so is anyone who didn't trade.
+Whoever is left at the end is paid by place from the vault, by a Solana program, and claims the prize from their own
+wallet.
 
-It is a game format, not a new market: the prices come from venues that already exist (Phoenix perps, live prediction
-markets). What Opposite adds is the room, the clock, the elimination and the payout.
+Every trade in a room is a real trade on the venue, so each room sends volume to Phoenix and Jupiter: Opposite is not a
+new market, it is a reason to trade on the ones that exist. A room can also be set to **paper**: the pot is still real,
+but everyone trades the same virtual balance at live prices, for players who only want to play for the pot.
+
+**The demo is devnet.** Phoenix and Jupiter run on mainnet only, so the version judges can click runs paper rooms on
+devnet with test dollars, and nothing costs money. Real-money rooms are built and switched off for the demo; they go
+live on mainnet after the hackathon.
 
 ## Try it in five minutes
 
@@ -108,8 +113,9 @@ The bottom half is out, and a player with no trade in the round is out.
 - `web/` — React + Vite. Lobby, room, perps desk with a live Phoenix chart, prediction desk with the outcome's chance
   chart, chat.
 
-Real-money mode (buy-ins in USDC, real Phoenix perps from the player's own Phoenix account, real prediction bets
-through Jupiter) is built behind a switch and turned off for the demo.
+Real-money rooms (buy-ins in USDC, real Phoenix perps from the player's own Phoenix account, real prediction bets
+through Jupiter) are the product; they are built behind a switch (`REAL_MODE=1`) and turned off for the devnet demo.
+In them only orders built by Opposite and signed by the player count, matched to Phoenix fills by signature.
 
 ![Perps room: Phoenix markets at live prices with a virtual bankroll](docs/perps-desk.png)
 
