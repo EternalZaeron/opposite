@@ -589,3 +589,4 @@ button { cursor: pointer; }
 .pd-out { flex-direction: column; align-items: center; gap: 2px; min-width: 0; padding: 10px 10px; }
 .pd-olabel { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; }
 .pd-out b { font-size: 16px; }
+.pd-src { font-size: 12px; }

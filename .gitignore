@@ -7,3 +7,4 @@ program/target
 program/.anchor
 *.log
 .DS_Store
+submission/.elevenlabs

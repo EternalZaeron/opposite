@@ -50,7 +50,7 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
     <section className="hero">
       <div className="hero-in">
         <h1>Last one standing<br />takes the pot.</h1>
-        <p>Everyone pays the same buy-in. Each round the weaker half is out: by the return on demo perps at Phoenix prices, or by a wrong call on a prediction. Whoever is left is paid by place.</p>
+        <p>Everyone pays the same buy-in. Each round the weaker half is out: ranked by return on demo perps at Phoenix prices or on live prediction markets. Whoever is left is paid by place.</p>
         <div className="hero-act">
           <button className="btn gold" onClick={() => setCreating(true)}>Create a room</button>
           {counts.upcoming > 0 && <button className="btn ghost" onClick={findSeat} title="Opens the soonest room with a free seat">Find a seat</button>}
@@ -179,6 +179,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
   const problem = !(f.entry >= 1 && f.entry <= 1000) ? 'Buy-in is $1 to $1,000.'
     : !(f.maxPlayers >= 2 && f.maxPlayers <= 64) ? 'A room has 2 to 64 seats.'
     : !(f.rounds >= 1 && f.rounds <= 10) ? 'A room has 1 to 10 rounds.'
+    : !(f.bankroll >= 5 && f.bankroll <= 1_000_000) ? 'The starting balance is $5 to $1,000,000.'
     : f.password && f.password.length < 4 ? 'A password needs at least 4 characters.'
     : f.payout === 'even' && f.maxPlayers > 14 ? 'An even split pays at most 14 players: pick a payout table for bigger rooms.'
     : f.mode === 'trading' && !f.anyMarket && !f.markets.length ? 'Pick at least one market, or allow any.'
@@ -238,7 +239,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
           <label className="fl"><span>Rounds</span><input className="num" type="number" min={1} max={10} value={f.rounds} onChange={num('rounds')} /></label>
           <label className="fl"><span>Round length</span><select value={f.roundMins} onChange={num('roundMins')}>{lengths.map((m) => <option key={m} value={m}>{len(m * 60)}</option>)}</select></label>
           <label className="fl"><span>Starts</span><select value={f.startInMins} onChange={num('startInMins')}>{STARTS.map(([m, t]) => <option key={m} value={m}>{t}</option>)}</select></label>
-          <label className="fl"><span>Starting balance</span><select value={f.bankroll} onChange={num('bankroll')}>{[1000, 10000, 100000, 1000000].map((v) => <option key={v} value={v}>{money(v)} virtual</option>)}</select></label>
+          <label className="fl"><span>Starting balance, $ (virtual)</span><input className="num" type="number" min={5} max={1000000} step="any" list="bankrolls" value={f.bankroll} onChange={num('bankroll')} /><datalist id="bankrolls">{[5, 100, 1000, 10000, 100000, 1000000].map((v) => <option key={v} value={v} />)}</datalist></label>
           <label className="fl"><span>Password</span><input type="password" autoComplete="new-password" placeholder="none: anyone with the link" value={f.password} onChange={(e) => setF({ ...f, password: e.target.value })} /></label>
           <div className="fl span2"><span>Payouts</span>
             <div className="payopts">

@@ -116,12 +116,21 @@ async function addBot(row: RoomRow) {
 
 /**
  * House rooms, so there is always a game about to start: when someone opens the lobby and no house room of a kind is
- * waiting, one is created (3 rounds of 5 minutes, starting on the next 5-minute mark at least 4 minutes away). A house
- * room whose only player is one person gets a test player just before the start, so one visitor can play a whole game.
+ * waiting, one is created on its round grid, `lead` seconds or more away. A house room whose only player is one person
+ * gets a test player just before the start, so one visitor can play a whole game (the test player always ranks last).
  */
-const HOUSE = [
-  { key: 'perps', title: 'Quick perps · 3 × 5 min', mode: 0, category: null as string | null },
-  { key: 'picks', title: 'Crypto up or down · 3 × 5 min', mode: 1, category: 'crypto' },
+interface HouseRoom { key: string; title: string; mode: 0 | 1; category: string | null; roundSecs: number; rounds: number; entry: number; seats: number; payout: number[]; bankroll: number; markets?: string[]; lead: number }
+const HOUSE: HouseRoom[] = [
+  // the quick games: a whole game in about 20 minutes, winner takes all
+  { key: 'perps', title: 'Quick perps · 3 × 5 min', mode: 0, category: null, roundSecs: 300, rounds: 3, entry: 10, seats: 12, payout: [10000], bankroll: 10_000, lead: 240 },
+  { key: 'picks', title: 'Crypto up or down · 3 × 5 min', mode: 1, category: 'crypto', roundSecs: 300, rounds: 3, entry: 10, seats: 12, payout: [10000], bankroll: 10_000, lead: 240 },
+  // longer rooms, so the lobby shows what else a room can be
+  { key: 'scalp15', title: 'Crypto 15-minute scalps · 4 × 15 min', mode: 1, category: 'crypto', roundSecs: 900, rounds: 4, entry: 25, seats: 16, payout: [5000, 3000, 2000], bankroll: 1_000, lead: 10800 },
+  { key: 'live', title: 'Live sports · 2 × 1 hour', mode: 1, category: 'live', roundSecs: 3600, rounds: 2, entry: 10, seats: 20, payout: [5000, 3000, 2000], bankroll: 10_000, lead: 10800 },
+  { key: 'sports', title: 'Sports league · 3 × 1 day', mode: 1, category: 'sports', roundSecs: 86400, rounds: 3, entry: 50, seats: 32, payout: [4000, 2500, 1500, 1200, 800], bankroll: 100_000, lead: 86400 },
+  { key: 'btcsol', title: 'BTC & SOL perps · 3 × 1 hour', mode: 0, category: null, roundSecs: 3600, rounds: 3, entry: 20, seats: 12, payout: [5000, 3000, 2000], bankroll: 10_000, markets: ['BTC', 'SOL'], lead: 21600 },
+  { key: 'whale', title: 'High roller perps · 5 × 4 hours', mode: 0, category: null, roundSecs: 14400, rounds: 5, entry: 100, seats: 9, payout: [5000, 3000, 2000], bankroll: 1_000_000, lead: 43200 },
+  { key: 'micro', title: 'Micro perps · $25 bankroll · 3 × 30 min', mode: 0, category: null, roundSecs: 1800, rounds: 3, entry: 5, seats: 10, payout: [], bankroll: 25, lead: 21600 },
 ];
 let houseBusy = false, houseAt = 0;
 async function ensureHouse() {
@@ -130,15 +139,18 @@ async function ensureHouse() {
   try {
     const r = await resolverKey();
     for (const h of HOUSE) {
-      const waiting = db.prepare('SELECT COUNT(*) n FROM rooms WHERE creator = ? AND mode = ? AND start_ts > ? AND settle_sig IS NULL').get(r.address, h.mode, now() + 60) as { n: number };
+      const waiting = db.prepare('SELECT COUNT(*) n FROM rooms WHERE creator = ? AND title = ? AND start_ts > ? AND settle_sig IS NULL').get(r.address, h.title, now() + 60) as { n: number };
       if (waiting.n > 0) continue;
-      const roundSecs = 300, rounds = 3, entry = 10, maxPlayers = 12, payout = [10000]; // winner takes all: a lone visitor against the test player takes the whole pot
-      const startTs = Math.ceil((now() + 240) / 300) * 300, endTs = startTs + rounds * roundSecs;
+      const { roundSecs, rounds, entry, seats: maxPlayers, payout } = h;
+      // start on the round grid (the 15-minute and hourly windows line up with the rounds), at least `lead` away
+      const grid = Math.min(roundSecs, 3600);
+      const startTs = Math.ceil((now() + h.lead) / grid) * grid, endTs = startTs + rounds * roundSecs;
       const id = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
       const roomA = await roomPda(r.address, id), mint = await arenaMint();
       const args = u8s(u64(id), u64(BigInt(Math.round(entry * 10 ** DECIMALS))), u16(maxPlayers), [h.mode, 0], i64(startTs), i64(endTs), i64(h.mode === 1 ? 86400 : 3600), u32(payout.length), ...payout.map(u16));
       db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms, host_start, paper, real_bets, markets, unlisted, pick_cat)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, 0, ?, 0, NULL, 0, ?)`).run(roomA, id.toString(), r.address, h.title, h.mode, entry, maxPlayers, startTs, roundSecs, rounds, endTs, Date.now(), 1, h.category);
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, 0, ?, 0, ?, 0, ?)`).run(roomA, id.toString(), r.address, h.title, h.mode, entry, maxPlayers, startTs, roundSecs, rounds, endTs, Date.now(), 1, h.markets ? JSON.stringify(h.markets) : null, h.category);
+      db.prepare('UPDATE rooms SET bankroll = ? WHERE pda = ?').run(h.bankroll, roomA);
       try {
         await sendServer([ix(ARENA_PROGRAM, [
           [r.address, AccountRole.WRITABLE_SIGNER], [r.address, AccountRole.READONLY_SIGNER], [mint, AccountRole.READONLY], [roomA, AccountRole.WRITABLE],
@@ -427,7 +439,8 @@ async function scorePicks(room: RoomRow, round: number, alive: string[]): Promis
 // ---------------- paper trading: virtual dollars at Phoenix's live prices; only the room's pot is real ----------------
 export const PAPER_START = 10_000, PAPER_FEE = 0.0005, PAPER_LEVERAGE = 10;
 /** what every player starts a room with (the host picks it; $10,000 by default) */
-export const BANKROLLS = [1_000, 10_000, 100_000, 1_000_000];
+/** the room's virtual starting balance: the creator picks any amount in this range */
+export const MIN_BANKROLL = 5, MAX_BANKROLL = 1_000_000;
 const startOf = (room: string) => (db.prepare('SELECT bankroll FROM rooms WHERE pda = ?').get(room) as { bankroll: number | null } | undefined)?.bankroll ?? PAPER_START;
 let marks: { at: number; m: Map<string, number> } = { at: 0, m: new Map() };
 export async function paperMarks() {
@@ -513,6 +526,8 @@ function paperFill(room: string, wallet: string, round: number, symbol: string, 
     const margin = (Math.abs(size0) * entry0) / book!.lev + (Math.abs(delta) * price) / lev;
     lev = Math.round(((Math.abs(size) * entry) / margin) * 100) / 100;
   } else entry = price;
+  // a remainder too small to keep is closed at this price: its profit or loss is booked, not dropped
+  if (Math.abs(size * price) < 0.01 && Math.abs(size) > 1e-12) cash += size * (price - entry);
   db.prepare('INSERT INTO paper_cash (room, wallet, cash) VALUES (?, ?, ?) ON CONFLICT (room, wallet) DO UPDATE SET cash = excluded.cash').run(room, wallet, cash);
   if (Math.abs(size * price) < 0.01) db.prepare('DELETE FROM paper_pos WHERE room = ? AND wallet = ? AND symbol = ?').run(room, wallet, symbol);
   else db.prepare('INSERT INTO paper_pos (room, wallet, symbol, size, entry, lev) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (room, wallet, symbol) DO UPDATE SET size = excluded.size, entry = excluded.entry, lev = excluded.lev').run(room, wallet, symbol, size, entry, lev);
@@ -750,7 +765,7 @@ function predReqOf(b: any): PredReq | string {
   const outcome = Number(b.outcome) === 1 ? 1 : 0;
   const q: PredReq = { act, market: String(b.market ?? ''), outcome, usd: Math.round(Number(b.usd) * 100) / 100, frac: Number(b.frac ?? 1) };
   if (act === 'buy' && !(q.usd! >= 1)) return 'Order size is $1 or more.';
-  if (act === 'sell' && !(q.frac! > 0 && q.frac! <= 1)) return 'Sell 1% to 100% of a position.';
+  if (act === 'sell' && !(q.frac! >= 0.01 && q.frac! <= 1)) return 'Sell 1% to 100% of a position.';
   return q;
 }
 /** checked when the order is built and again when its signed transaction lands */
@@ -1067,9 +1082,12 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
     if (p === '/api/arena/config') return ok({ program: ARENA_PROGRAM, mint: await arenaMint(), cluster: 'devnet', resolver: (await resolverKey()).address });
     if (p === '/api/arena/rooms' && method === 'GET') {
       // the public list: no unlisted test rooms, and no real-money rooms while real money is off (they still open by link)
-      const rows = db.prepare(`SELECT * FROM rooms WHERE created_ms > ? AND unlisted = 0 ${REAL_MODE ? '' : 'AND (paper = 1 OR (mode = 1 AND real_bets = 0))'} ORDER BY start_ts DESC LIMIT 60`).all(Date.now() - 14 * 86400_000) as unknown as RoomRow[];
-      ensureHouse().catch((e) => console.warn('house', (e as Error).message));
       const house = (await resolverKey()).address;
+      // house rooms that started with nobody but the house in them are left out before the limit, not after
+      const rows = db.prepare(`SELECT * FROM rooms WHERE created_ms > ? AND unlisted = 0 ${REAL_MODE ? '' : 'AND (paper = 1 OR (mode = 1 AND real_bets = 0))'}
+        AND NOT (creator = ? AND paper = 1 AND start_ts <= ? - 120 AND NOT EXISTS (SELECT 1 FROM equity q WHERE q.room = rooms.pda AND q.wallet NOT IN (SELECT wallet FROM bots WHERE bots.room = rooms.pda)))
+        ORDER BY start_ts DESC LIMIT 60`).all(Date.now() - 14 * 86400_000, house, now()) as unknown as RoomRow[];
+      ensureHouse().catch((e) => console.warn('house', (e as Error).message));
       const views = await Promise.all(rows.map((r) => roomView(r).then((v) => (r.creator === house && r.start_ts <= now() && (v as any).players.filter((x: any) => !x.bot).length === 0 ? null : v)).catch(() => null)));
       return ok({ rooms: views.filter((v) => v && v.status !== 'pending') });
     }
@@ -1129,7 +1147,8 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const q = await predQuotesShared(row.pda, uni.flatMap((m) => m.tokens!));
       const side = (tok: string) => { const x = q.get(tok); return x ? { bid: x.bid, ask: x.ask } : null; };
       // the price to beat only ever comes from Polymarket (its Chainlink opening price), never from another feed
-      await Promise.all(uni.filter((m) => m.coin && m.priceToBeat == null && (m.startTime ?? Infinity) <= now()).map((m) => pmPriceToBeat(m)));
+      // asked in the background: a slow answer shows up on the next poll instead of holding this one
+      for (const m of uni) if (m.coin && m.priceToBeat == null && (m.startTime ?? Infinity) <= now()) pmPriceToBeat(m).catch(() => undefined);
       const markets = uni.map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, icon: m.icon ?? null, closeTime: m.closeTime, startTime: m.startTime ?? null, volume: m.volume,
         coin: m.coin ?? null, span: m.span ?? null, priceToBeat: m.priceToBeat ?? null, live: m.kinds.includes('live'),
         outcomes: [{ label: m.yesLabel ?? 'Yes', token: m.tokens![0], ...side(m.tokens![0]) }, { label: m.noLabel ?? 'No', token: m.tokens![1], ...side(m.tokens![1]) }] }));
@@ -1459,8 +1478,8 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const paper = !(REAL_MODE && b.paper === false);
       const realBets = mode === 1 && REAL_MODE && b.paper === false;
       const pickCat = mode === 1 && ['crypto', 'sports', 'live'].includes(String(b.category)) ? String(b.category) : null;
-      const bankroll = b.bankroll == null ? PAPER_START : Number(b.bankroll);
-      if (!BANKROLLS.includes(bankroll)) return bad('Starting balance is $1,000, $10,000, $100,000 or $1,000,000.');
+      const bankroll = b.bankroll == null ? PAPER_START : Math.round(Number(b.bankroll) * 100) / 100;
+      if (!(bankroll >= MIN_BANKROLL && bankroll <= MAX_BANKROLL)) return bad('Starting balance is any amount from $5 to $1,000,000.');
       if (limited(`create:${ipOf(req)}`, 15, 3_600_000) || limited(`create:${b.wallet}`, 15, 3_600_000)) return bad('Too many rooms created in the last hour. Try again later.', 429);
       if ((db.prepare('SELECT COUNT(*) n FROM rooms WHERE creator = ? AND settle_sig IS NULL AND end_ts > ?').get(b.wallet, now()) as { n: number }).n >= 10) return bad('You have 10 rooms open already. Let some finish first.');
       let marketsJson: string | null = null;

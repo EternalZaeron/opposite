@@ -18,6 +18,8 @@ interface PBook { markets: PMarket[]; start: number; cash?: number; equity?: num
 const UP = '#3fc59a', DOWN = '#f0616d';
 const COINS = ['BTC', 'ETH', 'SOL', 'XRP'];
 const COIN_NAME: Record<string, string> = { BTC: 'Bitcoin', ETH: 'Ethereum', SOL: 'Solana', XRP: 'XRP' };
+/** quick amounts: the three largest of these that fit in half the starting balance */
+const CHIPS = [1, 5, 10, 20, 50, 100, 500, 1000, 5000, 10_000, 50_000, 100_000];
 const SPANS = ['5 min', '15 min', '1 hour', '4 hours'];
 const SPAN_SHORT: Record<string, string> = { '5 min': '5m', '15 min': '15m', '1 hour': '1h', '4 hours': '4h' };
 
@@ -38,7 +40,9 @@ export function PredDesk({ room, wallet }: { room: Room; wallet: WalletState }) 
   const [sel, setSel] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<0 | 1>(0);
   const [side, setSide] = useState<'buy' | 'sell'>('buy');
-  const [amt, setAmt] = useState('100');
+  const [amt, setAmt] = useState('');
+  // a first amount that fits the room: a tenth of the starting balance, $1 to $100
+  useEffect(() => { if (b?.start && amt === '') setAmt(String(Math.max(1, Math.min(100, Math.floor(b.start / 10))))); }, [b?.start]); // eslint-disable-line react-hooks/exhaustive-deps
   const [frac, setFrac] = useState(1);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ t: string; sig?: string; bad?: boolean } | null>(null);
@@ -182,7 +186,7 @@ export function PredDesk({ room, wallet }: { room: Room; wallet: WalletState }) 
         {side === 'buy' ? (
           <>
             <label className="pd-amt"><span>Amount</span><b className="num">$</b><input className="num" inputMode="decimal" style={{ width: `${Math.max(1, amt.length) + 0.4}ch` }} value={amt} onChange={(e) => setAmt(e.target.value.replace(/[^\d.]/g, ''))} /></label>
-            <div className="pd-chips">{[b.start / 1000, b.start / 100, b.start / 10].map((v) => <button key={v} onClick={() => setAmt(String(Math.round(((Number(amt) || 0) + v) * 100) / 100))}>+{money(v)}</button>)}<button onClick={() => setAmt(String(Math.floor(cash * 100) / 100))}>Max</button></div>
+            <div className="pd-chips">{CHIPS.filter((v) => v <= b.start / 2).slice(-3).map((v) => <button key={v} onClick={() => setAmt(String(Math.round(((Number(amt) || 0) + v) * 100) / 100))}>+{money(v)}</button>)}<button onClick={() => setAmt(String(Math.floor(cash * 100) / 100))}>Max</button></div>
             <div className="pd-win">
               <div><span>To win</span><small className="faint">{shares ? `${shares.toFixed(2)} shares at ${cents(o?.ask)}` : 'Enter an amount'}</small></div>
               <b className="num">{shares ? money(shares) : '$0'}</b>

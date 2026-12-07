@@ -1,13 +1,16 @@
 # Opposite
 
-**Survivor rooms for perps traders and prediction-market forecasters, settled on Solana.**
+**Elimination trading rooms for perps and prediction markets, settled on Solana.**
 
-Live demo (Solana devnet): **https://opposite.pro**
+**[Live demo (Solana devnet)](https://opposite.pro)** · **[Demo video](VIDEO_URL)** · Program
+[`3uLnc4Hf…KNG`](https://explorer.solana.com/address/3uLnc4HfwJyFuFw5cWSfGUVedHieFv3gfb55kxCRwKNG?cluster=devnet)
 
-Everyone in a room pays the same buy-in into an on-chain vault. The room plays in rounds. After each round the weaker
-half is out: in a perps room, the traders with the worst return; in a picks room, everyone whose call was wrong.
-Whoever is left at the end is paid by place from the vault, by a Solana program, and claims the prize from their own
-wallet.
+![Prediction room: Bitcoin up or down over 15 minutes, traded at the live order book](docs/prediction-desk.png)
+
+Everyone in a room pays the same buy-in into an on-chain vault and gets the same virtual bankroll. The room plays in
+rounds. In each round players trade, either Phoenix perps or live prediction-market shares, and are ranked by return
+over that round. The bottom half is out, and so is anyone who didn't trade. Whoever is left at the end is paid by
+place from the vault, by a Solana program, and claims the prize from their own wallet.
 
 It is a game format, not a new market: the prices come from venues that already exist (Phoenix perps, live prediction
 markets). What Opposite adds is the room, the clock, the elimination and the payout.
@@ -18,17 +21,20 @@ markets). What Opposite adds is the room, the clock, the elimination and the pay
    is a devnet transaction and the server pays the fee, so the wallet needs no SOL.
 2. Click **Add $100** next to your balance for test dollars (a devnet token; once every 10 minutes).
 3. In the lobby, join one of the house rooms: **Quick perps · 3 × 5 min** or **Crypto up or down · 3 × 5 min**. A new
-   one is always about to start (winner takes all). If you are alone in it, a test player takes the other seat before
-   the start, so you can play the whole game by yourself.
+   one is always about to start (winner takes all). The lobby also lists longer rooms to show what else a room can
+   be: 15-minute crypto scalps, live sports, a 3-day sports league, BTC & SOL perps, a $1M high-roller room and a $25
+   micro room.
 4. Perps room: open a long or short at the live Phoenix price with virtual $10,000, add TP/SL or a limit order. Every
-   order is a devnet transaction you sign. A round in which you don't trade counts as a loss.
-5. Picks room: before each round, call Bitcoin, Ethereum, Solana or XRP up or down over exactly that 5-minute window,
-   with a virtual stake at the live price. The call is recorded on devnet as a hash, so nobody can see your side before
-   the window opens.
+   order is a devnet transaction you sign.
+5. Prediction room: pick Bitcoin, Ethereum, Solana or XRP and a 5-minute, 15-minute, 1-hour or 4-hour window, and buy
+   Up or Down shares at the live order book. Sell any time, as often as you like; a market that closes pays $1 a
+   share to the winning side. Sports rooms work the same way on games being played right now. Every order is a devnet
+   transaction you sign.
 6. After the last round the winners are written on chain. Click **Collect** to move your prize to your wallet.
 
-You can also create your own room: perps or picks, buy-in, 2–64 players, rounds of 15 minutes to 7 days, payout
-winner-takes-all, top 3, top 5 or an even split, a password, and for picks a category (crypto, sports, live sports).
+You can also create your own room: perps or prediction markets, buy-in, 2–64 players, rounds of 15 minutes to 7 days,
+any virtual starting balance from $5 to $1,000,000, payout winner-takes-all, top 3, top 5 or an even split, a password, and
+for prediction rooms a category (crypto, sports, live sports).
 
 ## What is on chain
 
@@ -45,18 +51,19 @@ Program `3uLnc4HfwJyFuFw5cWSfGUVedHieFv3gfb55kxCRwKNG` (Anchor, devnet).
 
 The program is tested with LiteSVM (`program/programs/arena/tests/arena.rs`).
 
-Every in-room action is also a devnet transaction signed by the player: a perps order carries its order as a memo; a
-pick carries a commitment `sha256(salt | market | side | price | stake)`. The server is the fee payer and checks that
-the transaction it pays for is exactly the one it built.
+Every in-room action is also a devnet transaction signed by the player: each perps or prediction order carries the
+order as a memo. The server is the fee payer and checks that the transaction it pays for is exactly the one it built.
 
 ## How a round is scored
 
-- **Perps (demo):** each player starts with virtual $10,000. Orders fill at the live Phoenix mark with Phoenix's taker
-  fee; leverage, margin, liquidation, TP/SL and limit orders follow Phoenix's rules. A round is scored on the return
-  over exactly that round; the bottom half is out, and a player with no trade in the round is out.
-- **Picks:** a call must be on a market that closes inside the round (for the up/down windows, the window must also
-  open no earlier than the round). It is scored on the market's official resolution. A wrong call is out; a 50-50
-  resolution keeps the player in.
+Both room types use the same rule: a round is scored on the change in each player's equity over exactly that round.
+The bottom half is out, and a player with no trade in the round is out.
+
+- **Perps (demo):** orders fill at the live Phoenix mark with Phoenix's taker fee; leverage, margin, liquidation, TP/SL
+  and limit orders follow Phoenix's rules. Open positions are valued at the Phoenix mark.
+- **Prediction markets (demo):** buys fill at the best ask and sells at the best bid of the market's live order book;
+  an order is refused if the price moved more than 5¢ between building it and signing it. Open shares are valued at
+  the book's mid price. When a market resolves, its shares pay $1 to the winning side (50¢ each on a 50-50 result).
 - **Payout:** players are ranked by the round they went out in, then by that round's score, then by the whole game.
   Test players always rank below real players.
 
@@ -64,12 +71,26 @@ the transaction it pays for is exactly the one it built.
 
 - `program/` — the Anchor program.
 - `server/` — Node 24, TypeScript, SQLite. Builds every transaction, runs the round clock, scores rounds, settles,
-  runs the faucet, chat and house rooms. Prices: Phoenix perps API and WebSocket; prediction-market prices and
-  resolutions from the public Polymarket Gamma API (crypto up/down windows, crypto, sports and live games).
-- `web/` — React + Vite. Lobby, room, perps desk with a live Phoenix chart, picks board, chat.
+  runs the faucet, chat and house rooms. Prices: Phoenix perps API and WebSocket; prediction-market markets,
+  resolutions and price to beat from the public Polymarket Gamma API, and live bid/ask and price history from its
+  public CLOB API (crypto up/down windows, crypto, sports and live games).
+- `web/` — React + Vite. Lobby, room, perps desk with a live Phoenix chart, prediction desk with the outcome's chance
+  chart, chat.
 
 Real-money mode (buy-ins in USDC, real Phoenix perps from the player's own Phoenix account, real prediction bets
 through Jupiter) is built behind a switch and turned off for the demo.
+
+![Perps room: Phoenix markets at live prices with a virtual bankroll](docs/perps-desk.png)
+
+## Run it locally
+
+- **Web:** `cd web && npm install && npm run dev` serves http://localhost:5180 and proxies `/api` to the server on
+  port 8790.
+- **Server:** `cd server && npm install && npm start` (Node 24, port 8790). It signs as the arena's resolver with
+  `server/.cache/resolver.json`, a funded devnet keypair, and creates the test-dollar mint on first use. The program
+  only accepts its own resolver key (`RESOLVER` in `program/programs/arena/src/lib.rs`), so for a full local stack,
+  set your key there and deploy your own copy of the program.
+- **Program:** Anchor; the LiteSVM tests are in `program/programs/arena/tests/arena.rs`.
 
 ## Built during the hackathon
 

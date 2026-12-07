@@ -27,7 +27,7 @@ export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) 
         <a href="#/" className="back">Lobby</a>
         <div className="room-h">
           <div>
-            <div className="peek-game">{r.mode === 'trading' ? `${r.paper ? 'Demo perps · devnet' : 'Real perps · mainnet'} · ${!r.markets ? 'any Phoenix market' : r.markets.length === 1 ? `${r.markets[0]} only` : r.markets.join(', ')}` : r.realBets ? 'Prediction picks · real bets via Jupiter' : `${r.paper ? 'Prediction markets' : 'Prediction picks'} · ${r.category === 'live' ? 'live sports only' : r.category ? `${r.category} only` : 'any market'}`}{r.private && <> · <Lock /> password</>}</div>
+            <div className="peek-game">{r.mode === 'trading' ? `${r.paper ? 'Demo perps · devnet' : 'Real perps · mainnet'} · ${!r.markets ? 'any Phoenix market' : r.markets.length === 1 ? `${r.markets[0]} only` : r.markets.join(', ')}` : r.realBets ? 'Prediction picks · real bets via Jupiter' : `${r.paper ? 'Prediction markets' : 'Prediction picks'} · ${r.category === 'live' ? 'live sports only' : r.category ? `${r.category} only` : 'any market'}`}{r.paper && r.bankroll ? ` · ${money(r.bankroll)} virtual balance` : ''}{r.private && <> · <Lock /> password</>}</div>
             <h1>{r.title}</h1>
           </div>
           {clockFor ? (
@@ -63,7 +63,7 @@ export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) 
         {r.status === 'settled' && (
           <p className="proof">
             Winners were written to Solana{r.settleSig && <> in <a href={explorer(r.settleSig)} target="_blank" rel="noreferrer">this transaction</a></>}, together with a hash of every round’s scores
-            {r.resultsHash && <> (<a href={`/api/arena/results/${r.pda}`} target="_blank" rel="noreferrer">the scores</a>, sha256 <span className="num">{r.resultsHash.slice(0, 12)}…</span>)</>}. {r.mode === 'trading' ? (r.paper ? ' Every demo order is a devnet transaction the player signed, listed in the room with its link.' : ' Trading scores can be recomputed from each wallet’s public Phoenix fills.') : ' Every bet is a devnet transaction the player signed; its commitment opens to the pick shown here.'}
+            {r.resultsHash && <> (<a href={`/api/arena/results/${r.pda}`} target="_blank" rel="noreferrer">the scores</a>, sha256 <span className="num">{r.resultsHash.slice(0, 12)}…</span>)</>}. {r.mode === 'trading' ? (r.paper ? ' Every demo order is a devnet transaction the player signed, listed in the room with its link.' : ' Trading scores can be recomputed from each wallet’s public Phoenix fills.') : r.paper ? ' Every demo order is a devnet transaction the player signed, listed in the room with its link.' : ' Every bet is a devnet transaction the player signed; its commitment opens to the pick shown here.'}
           </p>
         )}
       </section>

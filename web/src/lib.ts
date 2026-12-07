@@ -82,7 +82,9 @@ export const len = (secs: number) => (secs % 86400 === 0 ? `${secs / 86400} d` :
 export const startLabel = (ts: number) => {
   const d = new Date(ts * 1000), today = new Date();
   const time = d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
-  return d.toDateString() === today.toDateString() ? time : `${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} ${time}`;
+  if (d.toDateString() === today.toDateString()) return time;
+  // within the week a short weekday keeps the label narrow enough for the lobby's start column
+  return d.getTime() - today.getTime() < 6 * 86400_000 ? `${d.toLocaleDateString('en-US', { weekday: 'short' })} ${time}` : `${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`;
 };
 export const place = (i: number) => `${i + 1}${['st', 'nd', 'rd'][i] ?? 'th'}`;
 
