@@ -21,11 +21,14 @@ markets). What Opposite adds is the room, the clock, the elimination and the pay
 The demo runs on Solana devnet with test dollars, so judges can play without spending anything. On mainnet the
 buy-in and the pot are USDC.
 
-1. Open https://opposite.pro and connect Phantom, Solflare or Backpack. Any network setting works: every transaction
-   is a devnet transaction and the server pays the fee, so the wallet needs no SOL.
-2. Click **Add $100** next to your balance for test dollars (a devnet token; once every 10 minutes).
+1. Open https://opposite.pro, click **Connect wallet** and choose **Play without a wallet**: a devnet wallet is made in
+   your browser and gets $100 of test dollars. Nothing to install. Or connect Phantom, Solflare or Backpack: any network
+   setting works, every transaction is a devnet transaction and the server pays the fee, so the wallet needs no SOL.
+2. Click **Add $100** next to your balance for more test dollars (a devnet token; once every 10 minutes).
 3. In the lobby, join one of the house rooms: **Quick perps · 3 × 5 min** or **Crypto up or down · 3 × 5 min**. A new
-   one is always about to start (winner takes all). The lobby also lists longer rooms to show what else a room can
+   one is always about to start (winner takes all). If nobody else joins, a test player takes the other seat just
+   before the start and trades at random, so you can play a whole game alone and it can still beat you.
+   The lobby also lists longer rooms to show what else a room can
    be: 15-minute crypto scalps, live sports, a 3-day sports league, BTC & SOL perps, a $1M high-roller room and a $25
    micro room.
 4. Perps room: open a long or short at the live Phoenix price with virtual $10,000, add TP/SL or a limit order. Every
@@ -57,6 +60,30 @@ The program is tested with LiteSVM (`program/programs/arena/tests/arena.rs`).
 
 Every in-room action is also a devnet transaction signed by the player: each perps or prediction order carries the
 order as a memo. The server is the fee payer and checks that the transaction it pays for is exactly the one it built.
+
+## Check it yourself
+
+One finished house room, [`94uhw4Hx…mqa`](https://explorer.solana.com/address/94uhw4HxM27UbsR11yemBFkcPaGfys6AtyFeqR4wmvqa?cluster=devnet)
+(**Quick perps · 3 × 5 min**, Dec 7, 2026), step by step on Solana devnet:
+
+| Step | Transaction |
+|---|---|
+| The room is created: buy-in, seats, times, payout table | [`CreateRoom`](https://explorer.solana.com/tx/jx4vciZNW6dsBLB342qExdqHytdrGYksbwbLJ8aYMQfk5VyzXfxN3vSdKU5vr3LqNJzFmDSjXk5Lc2NFwd7zSvz?cluster=devnet) |
+| A player pays the $10 buy-in into the vault | [`Join`](https://explorer.solana.com/tx/4P9o91fEduC8hHPYrDJNCjN1jX4TDJumBYaY5rfVcfRGsGnqaQpLu8vHWg3YLB5m89E7qDn1M3yBgQfucY77NuPL?cluster=devnet) |
+| A test player takes the second seat | [`Join`](https://explorer.solana.com/tx/cYnyhkQ1aBJgjBW4b4XXPTCb2dmSKUEVwgx7rgzQheEXKUZ5mQAGnZRiT76pKzo9Y4oTmTA1T8z9ThYmDhbuQen?cluster=devnet) |
+| A trade, signed by the player, the order in the memo | [Memo: "Long SOL $2000 at 5x"](https://explorer.solana.com/tx/5uCQ5EmSpdbmwYHugWBh9qvCVKwpVJRa4Je2ycRKYTp2USez4abur2Mh3qXqAexbXFkhyDd4vRysrBtEBYYp8cTA?cluster=devnet) |
+| The resolver names the winner and stores the SHA-256 of the scores | [`Settle`](https://explorer.solana.com/tx/4csdfDxu7d1qqEpTZ7ZwrJtgYrUDkSMh219yu5ZmmaJBrfQgfbdRNw6GCSHp4MZoVXhkfbZXwJFm8UQcUf6EN5FT?cluster=devnet) |
+| The winner takes the pot from the vault | [`Claim`](https://explorer.solana.com/tx/45UPuh5kRqFw4f2pGoAdo59SHzJiDKLnCJNYUU1f5iNBD7bwQiJWCrE5jhxKEzos4Kxq3qAD2yDYxTqzHErMTCdZ?cluster=devnet) |
+
+The scores behind that settle are public, and their hash is the one written on chain:
+
+```sh
+curl -s https://opposite.pro/api/arena/results/94uhw4HxM27UbsR11yemBFkcPaGfys6AtyFeqR4wmvqa | shasum -a 256
+# b1bbcfd0ac2c81573082fe70272d112cd71f805933d1cfb74c7bc5890de8c2f8
+```
+
+To watch a whole game without joining, click **Watch a demo game** in the lobby: four test players trade at random at
+live Phoenix prices, and the room goes through its rounds, the cut and the payout on chain like any other.
 
 ## How a round is scored
 

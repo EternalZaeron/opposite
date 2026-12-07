@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@noble/curves": "^1.9.7",
     "@solana/web3.js": "^1.98.4",
     "lightweight-charts": "^4.2.3",
     "react": "^19.1.0",

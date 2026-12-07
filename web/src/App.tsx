@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useWallet, WALLETS, type WalletState } from './wallet';
+import { DEMO_WALLET, useWallet, WALLETS, type WalletState } from './wallet';
 import { FREE_PHOENIX, freePhoenix, money, post, readToken, short, signIn, usePoll } from './lib';
 import { Lobby } from './Lobby';
 import { RoomPage } from './Room';
@@ -97,7 +97,7 @@ function WalletButton({ wallet }: { wallet: WalletState }) {
   if (wallet.pubkey) {
     return (
       <div className="wsel">
-        <button className="btn ghost" onClick={() => setOpen((x) => !x)}><span className="num">{short(wallet.pubkey)}</span></button>
+        <button className="btn ghost" onClick={() => setOpen((x) => !x)} title={wallet.walletId === 'demo' ? 'A devnet wallet kept in this browser' : undefined}>{wallet.walletId === 'demo' && <span className="faint">Demo · </span>}<span className="num">{short(wallet.pubkey)}</span></button>
         {open && <div className="wsel-menu"><button onClick={() => { navigator.clipboard?.writeText(wallet.pubkey!); setOpen(false); }}>Copy address</button><button onClick={() => { wallet.disconnect(); setOpen(false); }}>Disconnect</button></div>}
       </div>
     );
@@ -107,6 +107,9 @@ function WalletButton({ wallet }: { wallet: WalletState }) {
       <button className="btn gold" onClick={() => setOpen((x) => !x)}>Connect wallet</button>
       {open && (
         <div className="wsel-menu">
+          <button onClick={() => { wallet.connect(DEMO_WALLET.id); setOpen(false); }} title="A devnet wallet made in this browser, with $100 of test dollars. Nothing to install.">
+            <span className="wsel-demo" aria-hidden>◎</span>{DEMO_WALLET.name}
+          </button>
           {WALLETS.map((w) => (
             <button key={w.id} onClick={() => { wallet.connect(w.id); setOpen(false); }}>
               <img src={w.icon} alt="" width={18} height={18} />{w.name}{!w.get() && <span className="faint"> · install</span>}

@@ -24,7 +24,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { IncomingMessage } from 'node:http';
 import {
-  address, getAddressEncoder, getAddressDecoder, getProgramDerivedAddress, createKeyPairSignerFromBytes, generateKeyPairSigner, createSolanaRpc,
+  address, getAddressEncoder, getAddressDecoder, getProgramDerivedAddress, createKeyPairSignerFromBytes, createKeyPairSignerFromPrivateKeyBytes, generateKeyPairSigner, createSolanaRpc,
   pipe, createTransactionMessage, setTransactionMessageFeePayer, setTransactionMessageLifetimeUsingBlockhash, appendTransactionMessageInstructions,
   compileTransaction, partiallySignTransaction, getBase64EncodedWireTransaction, AccountRole, type Address, type KeyPairSigner,
 } from '@solana/kit';
@@ -94,9 +94,9 @@ export const ataOf = async (owner: string) => pda([enc.encode(address(owner)), e
 // ---------------- transactions ----------------
 async function blockhash() { return (await rpc.getLatestBlockhash({ commitment: 'confirmed' }).send()).value; }
 
-/** a test player takes a seat: a fresh server key, given the entry in test dollars. It never trades or picks. */
-async function addBot(row: RoomRow) {
-  const bot = await generateKeyPairSigner();
+/** a test player takes a seat: a fresh server key, given the entry in test dollars. In paper rooms it trades at random (botsTrade). */
+async function addBot(row: RoomRow, fixed?: KeyPairSigner) {
+  const bot = fixed ?? await generateKeyPairSigner();
   db.prepare('INSERT INTO bots (room, wallet) VALUES (?, ?)').run(row.pda, bot.address);
   try {
     const r = await resolverKey(), mint = await arenaMint(), ata = await ataOf(bot.address);
@@ -117,7 +117,7 @@ async function addBot(row: RoomRow) {
 /**
  * House rooms, so there is always a game about to start: when someone opens the lobby and no house room of a kind is
  * waiting, one is created on its round grid, `lead` seconds or more away. A house room whose only player is one person
- * gets a test player just before the start, so one visitor can play a whole game (the test player always ranks last).
+ * gets a test player just before the start, so one visitor can play a whole game (the test player trades at random and ranks where it finishes).
  */
 interface HouseRoom { format?: 'points'; key: string; title: string; mode: 0 | 1; category: string | null; roundSecs: number; rounds: number; entry: number; seats: number; payout: number[]; bankroll: number; markets?: string[]; lead: number }
 const HOUSE: HouseRoom[] = [
@@ -865,9 +865,107 @@ async function settleBets() {
   }
 }
 
+// ---------------- house test players: they trade at random, so a room against them is a real game ----------------
+const botNext = new Map<string, number>();
+async function botsTrade(room: RoomRow, k: number, alive: string[], r0: number, r1: number) {
+  const t = now();
+  if (t < r0 || t > r1 - 20) return;
+  const bots = (db.prepare('SELECT wallet FROM bots WHERE room = ?').all(room.pda) as { wallet: string }[]).map((b) => b.wallet).filter((w) => alive.includes(w));
+  for (const w of bots) {
+    const key = `${room.pda}|${w}`;
+    // the first move comes 5-60 seconds into the round, each player at its own moment; then one every 40-100 seconds
+    if (!botNext.has(key)) { botNext.set(key, Date.now() + 5_000 + Math.random() * 55_000); continue; }
+    if (botNext.get(key)! > Date.now()) continue;
+    botNext.set(key, Date.now() + 40_000 + Math.random() * 60_000);
+    if (botNext.size > 2000) botNext.clear();
+    try {
+      if (room.mode === 1) {
+        const marks = await predMarks(room, [w], k, false);
+        const book = paperBook(room.pda, w, marks);
+        db.prepare('INSERT INTO equity (room, round, wallet, start, peak) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING').run(room.pda, k, w, book.equity, startOf(room.pda));
+        const held = book.pos[0];
+        if (held && Math.random() < 0.5) {
+          const meta = predMeta(held.symbol);
+          const qt = meta && (await pmQuotes([meta.token], 1500)).get(meta.token);
+          if (qt) paperFill(room.pda, w, k, held.symbol, -held.size, qt.bid, 1, 'order', null, 0);
+        } else if (!held) {
+          const list = predUniverse(room);
+          const m = list[Math.floor(Math.random() * Math.min(list.length, 12))];
+          if (!m) continue;
+          const o: 0 | 1 = Math.random() < 0.5 ? 0 : 1;
+          const qt = (await pmQuotes([m.tokens![o]], 1500)).get(m.tokens![o]);
+          if (!qt || !(qt.ask > 0.03 && qt.ask < 0.97)) continue;
+          const usd = Math.max(0, book.free) * (0.2 + Math.random() * 0.4);
+          if (usd < 1) continue;
+          rememberPred(m, o);
+          paperFill(room.pda, w, k, predSym(m.marketId, o), usd / qt.ask, qt.ask, 1, 'order', null, 0);
+        }
+      } else {
+        const m = await paperMarks();
+        const book = paperBook(room.pda, w, m);
+        db.prepare('INSERT INTO equity (room, round, wallet, start, peak) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING').run(room.pda, k, w, book.equity, startOf(room.pda));
+        const held = book.pos[0];
+        if (held && Math.random() < 0.45) paperFill(room.pda, w, k, held.symbol, -held.size, held.mark, held.lev, 'order', null);
+        else if (!held) {
+          const l = (roomMarkets(room) ?? ['BTC', 'ETH', 'SOL']).filter((x) => m.has(x));
+          const sym = l[Math.floor(Math.random() * l.length)];
+          if (!sym) continue;
+          const lev = 2 + Math.floor(Math.random() * 4);
+          const usd = Math.max(0, book.free) * (0.2 + Math.random() * 0.4) * lev;
+          if (usd < 1) continue;
+          paperFill(room.pda, w, k, sym, ((Math.random() < 0.5 ? -1 : 1) * usd) / m.get(sym)!, m.get(sym)!, lev, 'order', null);
+        }
+      }
+      liveCache.clear();
+    } catch (e) { console.warn('bot trade', room.pda, (e as Error).message); }
+  }
+}
+
+// ---------------- the demo game: test players only, to watch a whole room play out without joining ----------------
+// Four test players with fixed keys (their token accounts are made once) play a perps room back to back while someone
+// has looked at it in the last half hour. Nobody else can join; its prizes are devnet test dollars nobody collects.
+export const DEMO_TITLE = 'Demo · test players only · 3 × 5 min';
+let demoKeys: Promise<KeyPairSigner[]> | null = null;
+function demoBots(): Promise<KeyPairSigner[]> {
+  return (demoKeys ??= (async () => {
+    const f = DIR + 'demo-bots.json';
+    if (!existsSync(f)) writeFileSync(f, JSON.stringify(Array.from({ length: 4 }, () => Array.from(randomBytes(32)))), { mode: 0o600 });
+    return Promise.all((JSON.parse(readFileSync(f, 'utf8')) as number[][]).map((s) => createKeyPairSignerFromPrivateKeyBytes(new Uint8Array(s))));
+  })());
+}
+const isDemo = (row: { title: string; creator: string }) => row.title === DEMO_TITLE;
+let demoInterest = 0, demoBusy = false;
+/** the demo room on now, or the next one */
+function demoRoom() {
+  return db.prepare('SELECT * FROM rooms WHERE title = ? AND settle_sig IS NULL AND end_ts > ? ORDER BY start_ts LIMIT 1').get(DEMO_TITLE, now()) as RoomRow | undefined;
+}
+async function ensureDemo() {
+  if (demoBusy || Date.now() - demoInterest > 30 * 60_000 || demoRoom()) return;
+  demoBusy = true;
+  try {
+    const r = await resolverKey(), mint = await arenaMint();
+    const roundSecs = 300, rounds = 3, entry = 10, startTs = now() + 75, endTs = startTs + rounds * roundSecs;
+    const id = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
+    const roomA = await roomPda(r.address, id);
+    const args = u8s(u64(id), u64(BigInt(Math.round(entry * 10 ** DECIMALS))), u16(4), [0, 0], i64(startTs), i64(endTs), i64(3600), u32(1), u16(10000));
+    db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms, host_start, paper, real_bets, markets, unlisted, pick_cat)
+      VALUES (?, ?, ?, ?, 0, ?, 4, 0, NULL, ?, ?, ?, ?, ?, 0, 1, 0, NULL, 1, NULL)`).run(roomA, id.toString(), r.address, DEMO_TITLE, entry, startTs, roundSecs, rounds, endTs, Date.now());
+    db.prepare('UPDATE rooms SET bankroll = ? WHERE pda = ?').run(10_000, roomA);
+    try {
+      await sendServer([ix(ARENA_PROGRAM, [
+        [r.address, AccountRole.WRITABLE_SIGNER], [r.address, AccountRole.READONLY_SIGNER], [mint, AccountRole.READONLY], [roomA, AccountRole.WRITABLE],
+        [await vaultPda(roomA), AccountRole.WRITABLE], [TOKEN, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY],
+      ], u8s(disc('create_room'), args))]);
+    } catch (e) { db.prepare('DELETE FROM rooms WHERE pda = ?').run(roomA); throw e; }
+    const row = roomRow(roomA)!;
+    for (const bot of await demoBots()) await addBot(row, bot);
+  } finally { demoBusy = false; }
+}
+
 let lastSweep = 0;
 async function tick() {
   await settleBets().catch((e) => console.warn('bets', (e as Error).message));
+  ensureDemo().catch((e) => console.warn('demo', (e as Error).message));
   const t = now();
   if (Date.now() - lastSweep > 10 * 60_000) {
     lastSweep = Date.now();
@@ -908,6 +1006,7 @@ async function tick() {
         const r0 = room.start_ts + k * room.round_secs, r1 = r0 + room.round_secs;
         // the round that is on by the clock (the previous one may still be waiting for its result)
         const cur = Math.max(k, Math.floor((t + 30 - room.start_ts) / room.round_secs));
+        if (room.paper && cur === k) await botsTrade(room, k, alive, r0, r1);
         if (room.mode === 0 && !room.paper && cur < room.rounds && t >= room.start_ts - 30) {
           // the round's equity: at its start, and the most it reached
           for (const w of alive) {
@@ -968,15 +1067,13 @@ export function standings(players: string[], rounds: { scores: Score[] }[]): str
   });
 }
 function winnersOf(players: string[], rounds: { scores: Score[] }[], payout: number[], room?: string) {
-  // test players rank below every real player; the program needs exactly min(places, players) winners, so a test player
-  // only takes a place when there are fewer real players than places (its share is devnet test dollars)
-  const bots = new Set(room ? (db.prepare('SELECT wallet FROM bots WHERE room = ?').all(room) as { wallet: string }[]).map((x) => x.wallet) : []);
-  const order = standings(players, rounds);
-  const ranked = [...order.filter((w) => !bots.has(w)), ...order.filter((w) => bots.has(w))];
+  // test players trade, so they rank where they finished: one that beats you takes the place (its share is devnet test
+  // dollars it never collects). The program needs exactly min(places, players) winners.
+  void room;
+  const ranked = standings(players, rounds);
   if (payout.length) return ranked.slice(0, Math.min(payout.length, players.length));
-  // even split: everyone still standing (a test player only if no real player is)
-  const left = aliveAfter(players, rounds);
-  return left.some((w) => !bots.has(w)) ? left.filter((w) => !bots.has(w)) : left;
+  // even split: everyone still standing
+  return aliveAfter(players, rounds);
 }
 
 /** the settle landed but its confirmation timed out: rebuild the same results (same winners, same rounds, same hash) */
@@ -1050,7 +1147,7 @@ async function roomView(row0: RoomRow, viewer?: string, pickKey?: string) {
   const c0 = row.start_ts + kc * row.round_secs;
   return {
     pda: row.pda, title: row.title, mode: row.mode === 0 ? 'trading' : 'picks', entry: row.entry, maxPlayers: row.max_players, private: !!row.private,
-    startTs: row.start_ts, hostStart: !!row.host_start, paper: !!row.paper, bankroll: row.bankroll ?? PAPER_START, format: row.format === 'points' ? 'points' : 'knockout', realBets: !!row.real_bets, markets: roomMarkets(row), category: row.pick_cat, roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
+    demo: isDemo(row), startTs: row.start_ts, hostStart: !!row.host_start, paper: !!row.paper, bankroll: row.bankroll ?? PAPER_START, format: row.format === 'points' ? 'points' : 'knockout', realBets: !!row.real_bets, markets: roomMarkets(row), category: row.pick_cat, roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
     players: entries.map((e) => ({ wallet: e.player, claimed: e.claimed, alive: alive.includes(e.player), ...(db.prepare('SELECT 1 FROM bots WHERE room = ? AND wallet = ?').get(row.pda, e.player) ? { bot: true } : {}) })),
     pot: chain ? chain.entryFee * chain.players : 0, round: t >= row.end_ts ? Math.min(k, row.rounds) : kc, roundStart: c0, roundEnd: c0 + row.round_secs,
     results: rounds, live, winners: chain?.winners ?? [], amounts: chain?.amounts ?? [], payout: chain?.payout ?? [], settleDeadline: chain?.settleDeadline ?? null,
@@ -1098,6 +1195,13 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
   if (method === 'POST' && /^\/api\/arena\/(real\/(order|close|register|register-free)|bet\/order)$/.test(p) && geoBlocked(req)) return bad('Real-money trading is not available in your region. Paper rooms are.', 403);
   try {
     if (p === '/api/arena/config') return ok({ program: ARENA_PROGRAM, mint: await arenaMint(), cluster: 'devnet', resolver: (await resolverKey()).address });
+    // the demo game to watch: the one on now or the next; asking for it keeps them coming for half an hour
+    if (p === '/api/arena/demo' && method === 'GET') {
+      demoInterest = Date.now();
+      await ensureDemo().catch((e) => console.warn('demo', (e as Error).message));
+      const d = demoRoom();
+      return d ? ok({ room: d.pda, startTs: d.start_ts }) : bad('The demo game is being set up. Try again in a minute.', 503);
+    }
     if (p === '/api/arena/rooms' && method === 'GET') {
       // the public list: no unlisted test rooms, and no real-money rooms while real money is off (they still open by link)
       const house = (await resolverKey()).address;
@@ -1550,6 +1654,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const r = await resolverKey(), roomA = address(row.pda), player = address(b.wallet), ata = await ataOf(b.wallet);
       const vault = await vaultPda(roomA), entry = await entryPda(roomA, b.wallet);
       if (p === '/api/arena/join') {
+        if (isDemo(row)) return bad('This is the demo game: only test players play it. Watch it here, or join a room from the lobby.');
         if (row.pass && limited(`pass:${ipOf(req)}`, 20, 60_000)) return bad('Too many password attempts. Wait a minute.', 429);
         if (row.pass && !(await passOk(String(b.password ?? ''), row.pass))) return bad('Wrong password.', 403);
         const bal: any = await rawRpc('getTokenAccountBalance', [ata, { commitment: 'confirmed' }]).catch(() => null);
@@ -1567,7 +1672,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       return ok({ tx: await build([ix(ARENA_PROGRAM, [[player, AccountRole.READONLY_SIGNER], [roomA, AccountRole.READONLY], [vault, AccountRole.WRITABLE], [ata, AccountRole.WRITABLE], [entry, AccountRole.WRITABLE], [TOKEN, AccountRole.READONLY]], disc(name))]) });
     }
 
-    // devnet demo: the host fills an empty seat with a test player (a fresh server key, paid in test dollars). It never trades or picks.
+    // devnet demo: the host fills an empty seat with a test player (a fresh server key, paid in test dollars). It trades at random.
     if (p === '/api/arena/bot') {
       if (!isKey(b.wallet)) return bad('Connect a wallet first.');
       const row = isKey(b.room) ? roomRow(b.room) : undefined;

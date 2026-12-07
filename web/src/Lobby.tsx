@@ -37,6 +37,17 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
   useEffect(() => { if (picked && picked.pda !== sel) setSel(picked.pda); }, [picked?.pda]); // eslint-disable-line
 
   // jump to the soonest room that still has a free seat and isn't yours yet
+  const [demoBusy, setDemoBusy] = useState(false);
+  const [demoMsg, setDemoMsg] = useState<string | null>(null);
+  const watchDemo = async () => {
+    setDemoBusy(true); setDemoMsg(null);
+    try {
+      const r = await fetch('/api/arena/demo'); const j = await r.json();
+      if (!r.ok) throw new Error(j.error ?? 'The demo game is not available right now.');
+      location.hash = `#/room/${j.room}`;
+    } catch (e) { setDemoMsg((e as Error).message); }
+    setDemoBusy(false);
+  };
   const findSeat = () => {
     const free = rooms.filter((r) => r.status === 'open' && r.players.length < r.maxPlayers && !(wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey)))
       .sort((a, b) => Number(a.hostStart) - Number(b.hostStart) || a.startTs - b.startTs)[0];
@@ -54,7 +65,9 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
         <div className="hero-act">
           <button className="btn gold" onClick={() => setCreating(true)}>Create a room</button>
           {counts.upcoming > 0 && <button className="btn ghost" onClick={findSeat} title="Opens the soonest room with a free seat">Find a seat</button>}
+          <button className="btn ghost" onClick={watchDemo} disabled={demoBusy} title="A room played by test players only, to see a whole game without joining">{demoBusy ? 'Opening…' : 'Watch a demo game'}</button>
         </div>
+        {demoMsg && <p className="hero-note">{demoMsg}</p>}
         <div className="hero-stats">
           <div><span>Registering</span><b>{counts.upcoming}</b></div>
           <div><span>Running</span><b>{counts.running}</b></div>

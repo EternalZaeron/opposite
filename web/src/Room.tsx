@@ -88,19 +88,20 @@ function Actions({ r, wallet, now, reload }: { r: Room; wallet: WalletState; now
   };
   const addBot = async () => {
     setBusy('bot'); setMsg(null);
-    try { await post('/api/arena/bot', { room: r.pda, wallet: wallet.pubkey }); setMsg({ t: 'A test player took a seat. It never trades, so it drops out in round 1.' }); reload(); } catch (e) { setMsg({ t: (e as Error).message, bad: true }); }
+    try { await post('/api/arena/bot', { room: r.pda, wallet: wallet.pubkey }); setMsg({ t: 'A test player took a seat. It trades at random every minute or so, so you have someone to beat.' }); reload(); } catch (e) { setMsg({ t: (e as Error).message, bad: true }); }
     setBusy(null);
   };
   return (
     <div className="acts">
-      {!wallet.pubkey && <button className="btn gold" onClick={() => wallet.connect()}>Connect a wallet to play</button>}
-      {wallet.pubkey && !me && r.status === 'open' && (r.players.length < r.maxPlayers ? (
+      {r.demo && <span className="demo-note"><b>Demo game.</b> Four test players trade at random at live Phoenix prices; nobody else can join. Watch the rounds, the cut and the payout, then join a real room from the <a href="#/">lobby</a>.</span>}
+      {!r.demo && !wallet.pubkey && <button className="btn gold" onClick={() => wallet.connect()}>Connect a wallet to play</button>}
+      {!r.demo && wallet.pubkey && !me && r.status === 'open' && (r.players.length < r.maxPlayers ? (
         <>
           {r.private && <input type="password" placeholder="Room password" value={pass} onChange={(e) => setPass(e.target.value)} />}
           <button className="btn gold" disabled={!!busy || (r.private && !pass)} onClick={() => act('join', '/api/arena/join', { password: pass })}>{busy === 'join' ? 'Confirm in your wallet…' : `Register · ${money(r.entry)}`}</button>
         </>
       ) : <span className="muted">Every seat is taken.</span>)}
-      {isHost && r.status === 'open' && r.players.length < r.maxPlayers && <button className="btn ghost" disabled={!!busy} title="Devnet demo: fills a seat with a test player paid in test dollars" onClick={addBot}>{busy === 'bot' ? 'Adding…' : 'Add a test player'}</button>}
+      {isHost && r.status === 'open' && r.players.length < r.maxPlayers && <button className="btn ghost" disabled={!!busy} title="Devnet demo: fills a seat with a test player paid in test dollars. It trades at random." onClick={addBot}>{busy === 'bot' ? 'Adding…' : 'Add a test player'}</button>}
       {isHost && r.status === 'open' && <button className="btn gold" disabled={!!busy || r.players.length < 2} title={r.players.length < 2 ? 'Needs at least two players' : 'Start the first round now'} onClick={() => act('start', '/api/arena/start')}>{busy === 'start' ? 'Confirm in your wallet…' : r.players.length < 2 ? 'Start now · needs 2 players' : `Start now · ${r.players.length} players`}</button>}
       {me && r.status === 'open' && <><span className="acts-note">{r.hostStart ? (isHost ? 'You’re registered. Start it when everyone is in.' : 'You’re registered. It starts when the host starts it.') : `You’re registered. It starts at ${startLabel(r.startTs)}.`}</span><button className="btn ghost" disabled={!!busy} onClick={() => act('leave', '/api/arena/leave')}>{busy === 'leave' ? 'Confirm…' : 'Unregister'}</button></>}
       {me && !me.alive && (r.status === 'ending' || r.status === 'settled') && myPlace < 0 && <span className="acts-note">You’re out of this room. The standings below show the round and why.</span>}
