@@ -2,7 +2,7 @@
 
 **Elimination trading rooms for perps and prediction markets, settled on Solana.**
 
-**[Live demo (Solana devnet)](https://opposite.pro)** · **[Demo video](VIDEO_URL)** · Program
+**[Live demo (Solana devnet)](https://opposite.pro)** · **[Demo video](https://youtu.be/73v7mTpDeAU)** · Program
 [`3uLnc4Hf…KNG`](https://explorer.solana.com/address/3uLnc4HfwJyFuFw5cWSfGUVedHieFv3gfb55kxCRwKNG?cluster=devnet)
 
 ![Prediction room: Bitcoin up or down over 15 minutes, traded at the live order book](docs/prediction-desk.png)
