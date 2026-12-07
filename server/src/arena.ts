@@ -136,6 +136,7 @@ let houseBusy = false, houseAt = 0;
 async function ensureHouse() {
   if (houseBusy || Date.now() - houseAt < 60_000) return;
   houseBusy = true; houseAt = Date.now();
+  let failed = false;
   try {
     const r = await resolverKey();
     for (const h of HOUSE) {
@@ -156,9 +157,9 @@ async function ensureHouse() {
           [r.address, AccountRole.WRITABLE_SIGNER], [r.address, AccountRole.READONLY_SIGNER], [mint, AccountRole.READONLY], [roomA, AccountRole.WRITABLE],
           [await vaultPda(roomA), AccountRole.WRITABLE], [TOKEN, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY],
         ], u8s(disc('create_room'), args))]);
-      } catch (e) { db.prepare('DELETE FROM rooms WHERE pda = ?').run(roomA); console.warn('house room', h.key, (e as Error).message); }
+      } catch (e) { db.prepare('DELETE FROM rooms WHERE pda = ?').run(roomA); console.warn('house room', h.key, (e as Error).message); failed = true; }
     }
-  } finally { houseBusy = false; }
+  } finally { houseBusy = false; if (failed) houseAt = Date.now() - 50_000; } // a failed room is tried again in about 10 s
 }
 
 /** a transaction paid by the resolver and signed by it (and `extra`); the players named as signers sign it in their wallet */
@@ -169,7 +170,14 @@ async function build(ixs: ReturnType<typeof ix>[], extra: KeyPairSigner[] = []) 
   const tx = await partiallySignTransaction([r.keyPair, ...extra.map((s) => s.keyPair)], compileTransaction(msg));
   return getBase64EncodedWireTransaction(tx);
 }
-async function sendServer(ixs: ReturnType<typeof ix>[], extra: KeyPairSigner[] = []) { return sendRaw(await build(ixs, extra)); }
+async function sendServer(ixs: ReturnType<typeof ix>[], extra: KeyPairSigner[] = []) {
+  // devnet sometimes hands out a blockhash its other nodes don't know yet: build once more with a fresh one
+  try { return await sendRaw(await build(ixs, extra)); } catch (e) {
+    if (!/blockhash not found/i.test((e as Error).message)) throw e;
+    await new Promise((f) => setTimeout(f, 1500));
+    return sendRaw(await build(ixs, extra));
+  }
+}
 
 /** broadcast a fully signed transaction and wait until it is confirmed */
 export async function sendRaw(b64: string): Promise<string> {
@@ -873,8 +881,8 @@ async function botsTrade(room: RoomRow, k: number, alive: string[], r0: number, 
   const bots = (db.prepare('SELECT wallet FROM bots WHERE room = ?').all(room.pda) as { wallet: string }[]).map((b) => b.wallet).filter((w) => alive.includes(w));
   for (const w of bots) {
     const key = `${room.pda}|${w}`;
-    // the first move comes 5-60 seconds into the round, each player at its own moment; then one every 40-100 seconds
-    if (!botNext.has(key)) { botNext.set(key, Date.now() + 5_000 + Math.random() * 55_000); continue; }
+    // the first move comes 5-35 seconds into the round, each player at its own moment; then one every 40-100 seconds
+    if (!botNext.has(key)) { botNext.set(key, Date.now() + 5_000 + Math.random() * 30_000); continue; }
     if (botNext.get(key)! > Date.now()) continue;
     botNext.set(key, Date.now() + 40_000 + Math.random() * 60_000);
     if (botNext.size > 2000) botNext.clear();
@@ -957,8 +965,11 @@ async function ensureDemo() {
         [await vaultPda(roomA), AccountRole.WRITABLE], [TOKEN, AccountRole.READONLY], [SYSTEM, AccountRole.READONLY],
       ], u8s(disc('create_room'), args))]);
     } catch (e) { db.prepare('DELETE FROM rooms WHERE pda = ?').run(roomA); throw e; }
+    // the room opens for watching right away; the test players take their seats in the 75 s before the start
     const row = roomRow(roomA)!;
-    for (const bot of await demoBots()) await addBot(row, bot);
+    void (async () => {
+      for (const bot of await demoBots()) await addBot(row, bot).catch((e) => console.warn('demo seat', (e as Error).message));
+    })();
   } finally { demoBusy = false; }
 }
 
@@ -1205,6 +1216,10 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
     if (p === '/api/arena/rooms' && method === 'GET') {
       // the public list: no unlisted test rooms, and no real-money rooms while real money is off (they still open by link)
       const house = (await resolverKey()).address;
+      // after a quiet spell the quick house rooms are made on this request: wait for them (a few seconds) so the first
+      // visitor sees them instead of an empty top of the lobby
+      const quickWaiting = (db.prepare('SELECT COUNT(*) n FROM rooms WHERE creator = ? AND title IN (?, ?) AND start_ts > ? AND settle_sig IS NULL').get(house, HOUSE[0].title, HOUSE[1].title, now() + 60) as { n: number }).n;
+      if (quickWaiting < 2) await Promise.race([ensureHouse().catch(() => {}), new Promise((f) => setTimeout(f, 12_000))]);
       // house rooms that started with nobody but the house in them are left out before the limit, not after
       const rows = db.prepare(`SELECT * FROM rooms WHERE created_ms > ? AND unlisted = 0 ${REAL_MODE ? '' : 'AND (paper = 1 OR (mode = 1 AND real_bets = 0))'}
         AND NOT (creator = ? AND paper = 1 AND start_ts <= ? - 120 AND NOT EXISTS (SELECT 1 FROM equity q WHERE q.room = rooms.pda AND q.wallet NOT IN (SELECT wallet FROM bots WHERE bots.room = rooms.pda)))

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Buffer } from 'buffer';
-import { createChart, LineStyle, type IChartApi, type IPriceLine, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts';
+import { createChart, type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts';
 import { VersionedTransaction } from '@solana/web3.js';
 import type { WalletState } from './wallet';
 import { clock, explorer, money, post, toB64, usePoll, useNow, type Room } from './lib';
