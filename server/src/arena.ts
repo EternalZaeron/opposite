@@ -28,7 +28,7 @@ import {
   pipe, createTransactionMessage, setTransactionMessageFeePayer, setTransactionMessageLifetimeUsingBlockhash, appendTransactionMessageInstructions,
   compileTransaction, partiallySignTransaction, getBase64EncodedWireTransaction, AccountRole, type Address, type KeyPairSigner,
 } from '@solana/kit';
-import { phoenixFills, pmLivePrice, pmMarket, pmMarkets, type PmMarket } from './sources.ts';
+import { phoenixFills, pmLivePrice, pmMarket, pmMarkets, pmQuotes, pmHistory, type PmMarket } from './sources.ts';
 /** a picks room's markets: any, or only one kind (live = sports games already being played) */
 const catOk = (row: { pick_cat: string | null }, m: PmMarket) => !row.pick_cat || m.kinds.includes(row.pick_cat as PmMarket['kinds'][number]);
 const CAT_NAME: Record<string, string> = { crypto: 'crypto', sports: 'sports', live: 'live sports' };
@@ -138,7 +138,7 @@ async function ensureHouse() {
       const roomA = await roomPda(r.address, id), mint = await arenaMint();
       const args = u8s(u64(id), u64(BigInt(Math.round(entry * 10 ** DECIMALS))), u16(maxPlayers), [h.mode, 0], i64(startTs), i64(endTs), i64(h.mode === 1 ? 86400 : 3600), u32(payout.length), ...payout.map(u16));
       db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms, host_start, paper, real_bets, markets, unlisted, pick_cat)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, 0, ?, 0, NULL, 0, ?)`).run(roomA, id.toString(), r.address, h.title, h.mode, entry, maxPlayers, startTs, roundSecs, rounds, endTs, Date.now(), h.mode === 0 ? 1 : 0, h.category);
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, 0, ?, 0, NULL, 0, ?)`).run(roomA, id.toString(), r.address, h.title, h.mode, entry, maxPlayers, startTs, roundSecs, rounds, endTs, Date.now(), 1, h.category);
       try {
         await sendServer([ix(ARENA_PROGRAM, [
           [r.address, AccountRole.WRITABLE_SIGNER], [r.address, AccountRole.READONLY_SIGNER], [mint, AccountRole.READONLY], [roomA, AccountRole.WRITABLE],
@@ -261,6 +261,8 @@ try { db.exec('ALTER TABLE picks ADD COLUMN usd REAL'); } catch { /* already the
 try { db.exec('ALTER TABLE picks ADD COLUMN price REAL'); } catch { /* already there */ }
 db.exec('CREATE TABLE IF NOT EXISTS real_builds (id TEXT PRIMARY KEY, room TEXT NOT NULL, wallet TEXT NOT NULL, datas TEXT NOT NULL, expires_ms INTEGER NOT NULL)');
 db.exec('CREATE TABLE IF NOT EXISTS bots (room TEXT NOT NULL, wallet TEXT NOT NULL, PRIMARY KEY (room, wallet))');
+try { db.exec('ALTER TABLE rooms ADD COLUMN bankroll REAL'); } catch { /* already there */ }
+db.exec('CREATE TABLE IF NOT EXISTS pred_meta (symbol TEXT PRIMARY KEY, market TEXT NOT NULL, outcome INTEGER NOT NULL, token TEXT NOT NULL, event TEXT, title TEXT, label TEXT, close_ms INTEGER NOT NULL, last REAL)');
 db.exec('CREATE TABLE IF NOT EXISTS sponsored (wallet TEXT PRIMARY KEY, ip TEXT NOT NULL, at_ms INTEGER NOT NULL, sig TEXT)');
 db.exec('CREATE TABLE IF NOT EXISTS bet_builds (sig TEXT, order_key TEXT PRIMARY KEY, room TEXT NOT NULL, wallet TEXT NOT NULL, round INTEGER NOT NULL, market TEXT NOT NULL, is_yes INTEGER NOT NULL, usd REAL NOT NULL, title TEXT, at_ms INTEGER NOT NULL)');
 db.exec(`
@@ -280,7 +282,7 @@ try { db.exec('ALTER TABLE picks ADD COLUMN salt TEXT'); } catch { /* already th
 try { db.exec('ALTER TABLE rooms ADD COLUMN unlisted INTEGER NOT NULL DEFAULT 0'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE rooms ADD COLUMN pick_cat TEXT'); } catch { /* already there */ }
 db.exec('CREATE TABLE IF NOT EXISTS pick_keys (room TEXT NOT NULL, wallet TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (room, wallet))');
-interface RoomRow { pick_cat: string | null; markets: string | null; real_bets: number; paper: number; host_start: number; pda: string; id: string; creator: string; title: string; mode: number; entry: number; max_players: number; private: number; pass: string | null; start_ts: number; round_secs: number; rounds: number; end_ts: number; created_ms: number; settle_sig: string | null; results_hash: string | null }
+interface RoomRow { bankroll: number | null; pick_cat: string | null; markets: string | null; real_bets: number; paper: number; host_start: number; pda: string; id: string; creator: string; title: string; mode: number; entry: number; max_players: number; private: number; pass: string | null; start_ts: number; round_secs: number; rounds: number; end_ts: number; created_ms: number; settle_sig: string | null; results_hash: string | null }
 /** real-money rooms (Phoenix perps on mainnet, Jupiter bets): off unless REAL_MODE=1 */
 const REAL_MODE = process.env.REAL_MODE === '1';
 const roomRow = (pda: string) => db.prepare('SELECT * FROM rooms WHERE pda = ?').get(pda) as RoomRow | undefined;
@@ -424,6 +426,9 @@ async function scorePicks(room: RoomRow, round: number, alive: string[]): Promis
 
 // ---------------- paper trading: virtual dollars at Phoenix's live prices; only the room's pot is real ----------------
 export const PAPER_START = 10_000, PAPER_FEE = 0.0005, PAPER_LEVERAGE = 10;
+/** what every player starts a room with (the host picks it; $10,000 by default) */
+export const BANKROLLS = [1_000, 10_000, 100_000, 1_000_000];
+const startOf = (room: string) => (db.prepare('SELECT bankroll FROM rooms WHERE pda = ?').get(room) as { bankroll: number | null } | undefined)?.bankroll ?? PAPER_START;
 let marks: { at: number; m: Map<string, number> } = { at: 0, m: new Map() };
 export async function paperMarks() {
   if (Date.now() - marks.at < 3000) return marks.m;
@@ -480,7 +485,7 @@ const roomMarkets = (row: RoomRow): string[] | null => (row.markets ? JSON.parse
 const allowed = (row: RoomRow, symbol: string) => { const l = roomMarkets(row); return !l || l.includes(symbol); };
 
 function paperBook(room: string, wallet: string, m: Map<string, number>) {
-  const cash = (db.prepare('SELECT cash FROM paper_cash WHERE room = ? AND wallet = ?').get(room, wallet) as { cash: number } | undefined)?.cash ?? PAPER_START;
+  const cash = (db.prepare('SELECT cash FROM paper_cash WHERE room = ? AND wallet = ?').get(room, wallet) as { cash: number } | undefined)?.cash ?? startOf(room);
   const pos = (db.prepare('SELECT symbol, size, entry, lev FROM paper_pos WHERE room = ? AND wallet = ?').all(room, wallet) as { symbol: string; size: number; entry: number; lev: number }[])
     .map((p) => { const mark = m.get(p.symbol) ?? p.entry; return { ...p, mark, pnl: p.size * (mark - p.entry), notional: Math.abs(p.size) * mark, margin: (Math.abs(p.size) * mark) / p.lev }; });
   const equity = cash + pos.reduce((t, p) => t + p.pnl, 0);
@@ -490,10 +495,10 @@ function paperBook(room: string, wallet: string, m: Map<string, number>) {
   return { cash, pos, equity, exposure: pos.reduce((t, p) => t + p.notional, 0), used, reserved, free: equity - used };
 }
 /** fill a market order at the mark; `usd` is the notional, signed by side. Closing part or all of a position realises its PnL */
-function paperFill(room: string, wallet: string, round: number, symbol: string, delta: number, price: number, lev = 10, kind = 'order', sig: string | null = null) {
+function paperFill(room: string, wallet: string, round: number, symbol: string, delta: number, price: number, lev = 10, kind = 'order', sig: string | null = null, feeRate = PAPER_FEE) {
   const book = db.prepare('SELECT size, entry, lev FROM paper_pos WHERE room = ? AND wallet = ? AND symbol = ?').get(room, wallet, symbol) as { size: number; entry: number; lev: number } | undefined;
-  let cash = (db.prepare('SELECT cash FROM paper_cash WHERE room = ? AND wallet = ?').get(room, wallet) as { cash: number } | undefined)?.cash ?? PAPER_START;
-  const fee = Math.abs(delta) * price * PAPER_FEE;
+  let cash = (db.prepare('SELECT cash FROM paper_cash WHERE room = ? AND wallet = ?').get(room, wallet) as { cash: number } | undefined)?.cash ?? startOf(room);
+  const fee = Math.abs(delta) * price * feeRate;
   cash -= fee;
   const size0 = book?.size ?? 0, entry0 = book?.entry ?? price;
   let size = size0 + delta, entry = entry0;
@@ -591,7 +596,7 @@ async function paperDo(row: RoomRow, wallet: string, q: PaperReq, sig: string): 
   const mark = m.get(q.symbol)!;
   const book = paperBook(row.pda, wallet, m);
   const held = book.pos.find((x) => x.symbol === q.symbol);
-  db.prepare('INSERT INTO equity (room, round, wallet, start, peak) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING').run(row.pda, k, wallet, book.equity, PAPER_START);
+  db.prepare('INSERT INTO equity (room, round, wallet, start, peak) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING').run(row.pda, k, wallet, book.equity, startOf(row.pda));
   liveCache.clear();
   if (q.act === 'cancel') { db.prepare('DELETE FROM paper_orders WHERE id = ? AND wallet = ?').run(q.id ?? 0, wallet); return 'Order cancelled.'; }
   if (q.act === 'tpsl') { setTpSl(row.pda, wallet, q.symbol, q.tp, q.sl); return q.tp == null && q.sl == null ? 'Take-profit and stop removed.' : 'Take-profit and stop saved.'; }
@@ -648,11 +653,11 @@ function paperTriggers(room: RoomRow, w: string, k: number, m: Map<string, numbe
 /** equity at each round's start and end, taken by the clock (every few seconds) so a round is judged on exactly its own time */
 async function paperSnapshots() {
   const t = now();
-  const all = db.prepare('SELECT * FROM rooms WHERE mode = 0 AND settle_sig IS NULL AND start_ts <= ? AND end_ts + 3600 > ?').all(t, t) as unknown as RoomRow[];
+  const all = db.prepare('SELECT * FROM rooms WHERE settle_sig IS NULL AND start_ts <= ? AND end_ts + 3600 > ? AND (mode = 0 OR paper = 1)').all(t, t) as unknown as RoomRow[];
   if (!all.length) return;
-  const m = await paperMarks();
+  const m = all.some((r) => r.mode === 0) ? await paperMarks() : new Map<string, number>();
   // real rooms: the prices at each round boundary as it passes
-  for (const room of all.filter((r) => !r.paper)) {
+  for (const room of all.filter((r) => !r.paper && r.mode === 0)) {
     for (let k = 0; k <= room.rounds && room.start_ts + k * room.round_secs <= t; k++) {
       db.prepare('INSERT INTO round_marks (room, k, json) VALUES (?, ?, ?) ON CONFLICT DO NOTHING').run(room.pda, k, JSON.stringify(Object.fromEntries(m)));
     }
@@ -663,28 +668,148 @@ async function paperSnapshots() {
     const players = entries.map((e) => e.player);
     const alive = aliveAfter(players, roundsOf(room.pda));
     const cur = Math.floor((t - room.start_ts) / room.round_secs);
+    // prediction rooms: resolved markets pay out first, then everything is valued at the order book's mid
+    const rm = room.mode === 1 ? await predMarks(room, alive, Math.min(cur, room.rounds - 1)) : m;
     for (const w of alive) {
       // the previous round ends and this one starts on the same book, before any trigger fires, so nothing counts twice
-      const eq = paperBook(room.pda, w, m).equity;
+      const eq = paperBook(room.pda, w, rm).equity;
       for (let k = 0; k < Math.min(cur, room.rounds); k++) {
         const e = db.prepare('SELECT end_eq FROM equity WHERE room = ? AND round = ? AND wallet = ?').get(room.pda, k, w) as { end_eq: number | null } | undefined;
         if (e && e.end_eq == null) db.prepare('UPDATE equity SET end_eq = ? WHERE room = ? AND round = ? AND wallet = ?').run(eq, room.pda, k, w);
       }
-      if (cur < room.rounds) db.prepare('INSERT INTO equity (room, round, wallet, start, peak) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING').run(room.pda, cur, w, eq, PAPER_START);
-      if (cur < room.rounds) paperTriggers(room, w, cur, m);
+      if (cur < room.rounds) db.prepare('INSERT INTO equity (room, round, wallet, start, peak) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING').run(room.pda, cur, w, eq, startOf(room.pda));
+      if (cur < room.rounds && room.mode === 0) paperTriggers(room, w, cur, m);
     }
   }
 }
 async function scorePaper(room: RoomRow, round: number, alive: string[], final: boolean): Promise<Score[]> {
-  const m = final ? new Map<string, number>() : await paperMarks();
+  const m = final ? new Map<string, number>() : room.mode === 1 ? await predMarks(room, alive, round, false) : await paperMarks();
   return alive.map((w) => {
     const e = db.prepare('SELECT start, end_eq FROM equity WHERE room = ? AND round = ? AND wallet = ?').get(room.pda, round, w) as { start: number | null; end_eq: number | null } | undefined;
-    const start = e?.start ?? PAPER_START;
+    const start = e?.start ?? startOf(room.pda);
     const end = final ? (e?.end_eq ?? start) : paperBook(room.pda, w, m).equity;
     // a trade is an order the player made: market orders, closes and their limit fills (not take-profit, stop or liquidation)
     const trades = (db.prepare("SELECT COUNT(*) n FROM paper_fills WHERE room = ? AND wallet = ? AND round = ? AND kind IN ('order', 'limit')").get(room.pda, w, round) as { n: number }).n;
     return { wallet: w, out: false, pnl: end - start, base: start, pct: ((end - start) / Math.max(start, 1)) * 100, trades };
   });
+}
+
+
+// ---------------- prediction trading: virtual dollars at Polymarket's live order book ----------------
+// A position is shares of one outcome of one market, kept in the paper tables as symbol `POLY-<id>-<0|1>` at 1x.
+// A buy fills at the ask, a sell at the bid; a resolved market pays $1 (or $0, or $0.50) a share.
+const predSym = (marketId: string, o: 0 | 1) => `${marketId}-${o}`;
+/** one quote fetch per room at a time, shared by everyone watching it */
+const predQ = new Map<string, { at: number; p: Promise<Map<string, import('./sources.ts').Quote>> }>();
+function predQuotesShared(room: string, tokens: string[]) {
+  const hit = predQ.get(room);
+  if (hit && Date.now() - hit.at < 1500) return hit.p;
+  const p = pmQuotes(tokens).catch(() => new Map());
+  predQ.set(room, { at: Date.now(), p });
+  if (predQ.size > 500) predQ.clear();
+  return p;
+}
+const predMeta = (sym: string) => db.prepare('SELECT * FROM pred_meta WHERE symbol = ?').get(sym) as { symbol: string; market: string; outcome: number; token: string; event: string; title: string; label: string; close_ms: number; last: number | null } | undefined;
+/** the markets a prediction room trades now: open, in the room's category, with an order book */
+function predUniverse(row: RoomRow) {
+  const t = now();
+  return pmMarkets().filter((m) => m.tokens && m.closeTime / 1000 > t + 15 && m.yesPrice != null && m.yesPrice >= 0.02 && m.yesPrice <= 0.98 && catOk(row, m)
+    // up/down windows: the one running now and the next ones about to open
+    && !(m.startTime && m.startTime > t + 20 * 60)).slice(0, 60);
+}
+function rememberPred(m: PmMarket, o: 0 | 1) {
+  db.prepare('INSERT INTO pred_meta (symbol, market, outcome, token, event, title, label, close_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (symbol) DO UPDATE SET close_ms = excluded.close_ms')
+    .run(predSym(m.marketId, o), m.marketId, o, m.tokens![o], m.eventTitle, m.title, o === 0 ? m.yesLabel ?? 'Yes' : m.noLabel ?? 'No', m.closeTime);
+}
+/** marks (mid prices) for every position held in a room; markets that resolved are paid out first */
+async function predMarks(room: RoomRow, wallets: string[], k: number, settleResolved = true): Promise<Map<string, number>> {
+  const held = db.prepare(`SELECT DISTINCT symbol FROM paper_pos WHERE room = ? AND wallet IN (${wallets.map(() => '?').join(',') || "''"})`).all(room.pda, ...wallets) as { symbol: string }[];
+  const metas = held.map((h) => predMeta(h.symbol)).filter((x): x is NonNullable<ReturnType<typeof predMeta>> => !!x);
+  const q = await pmQuotes(metas.map((x) => x.token)).catch(() => new Map());
+  const m = new Map<string, number>();
+  for (const x of metas) {
+    const qt = q.get(x.token);
+    if (qt) { const mid = (qt.bid + qt.ask) / 2; m.set(x.symbol, mid); db.prepare('UPDATE pred_meta SET last = ? WHERE symbol = ?').run(mid, x.symbol); }
+    else if (x.last != null) m.set(x.symbol, x.last);
+    // a market can resolve before its end date (a game ends, a 'by date' market hits): when its book is gone, ask
+    if (settleResolved && (x.close_ms <= Date.now() || !qt)) {
+      const r = await resolution(x.symbol);
+      if (r.resolved && r.yesPays != null) {
+        m.set(x.symbol, r.yesPays);
+        for (const p of db.prepare('SELECT wallet, size FROM paper_pos WHERE room = ? AND symbol = ?').all(room.pda, x.symbol) as { wallet: string; size: number }[])
+          paperFill(room.pda, p.wallet, k, x.symbol, -p.size, r.yesPays, 1, 'resolve', null, 0);
+      }
+    }
+  }
+  return m;
+}
+interface PredReq { act: 'buy' | 'sell'; market: string; outcome: 0 | 1; usd?: number; frac?: number; /** the price when the order was built */ px?: number }
+function predReqOf(b: any): PredReq | string {
+  const act = b.act === 'sell' ? 'sell' : b.act === 'buy' ? 'buy' : null;
+  if (!act) return 'Unknown order.';
+  const outcome = Number(b.outcome) === 1 ? 1 : 0;
+  const q: PredReq = { act, market: String(b.market ?? ''), outcome, usd: Math.round(Number(b.usd) * 100) / 100, frac: Number(b.frac ?? 1) };
+  if (act === 'buy' && !(q.usd! >= 1)) return 'Order size is $1 or more.';
+  if (act === 'sell' && !(q.frac! > 0 && q.frac! <= 1)) return 'Sell 1% to 100% of a position.';
+  return q;
+}
+/** checked when the order is built and again when its signed transaction lands */
+async function predCheck(row: RoomRow, wallet: string, q: PredReq): Promise<string | null> {
+  const { room: chain, entries } = await chainState(row.pda);
+  const r = syncStart(row, chain);
+  if (!chain || chain.settled || chain.cancelled) return 'The room is over.';
+  const t = now(), k = Math.floor((t - r.start_ts) / r.round_secs);
+  if (t < r.start_ts) return 'Trading opens when the room starts.';
+  if (k >= r.rounds) return 'The room is over.';
+  if (!aliveAfter(entries.map((e) => e.player), roundsOf(r.pda)).includes(wallet)) return 'You are not playing in this room.';
+  const sym = predSym(q.market, q.outcome);
+  if (q.act === 'sell') {
+    const held = db.prepare('SELECT size FROM paper_pos WHERE room = ? AND wallet = ? AND symbol = ?').get(r.pda, wallet, sym) as { size: number } | undefined;
+    if (!(held && held.size > 0)) return 'No shares to sell.';
+    const meta = predMeta(sym);
+    if (!meta || meta.close_ms <= Date.now()) return 'This market has closed: it pays out when it resolves.';
+    const qt = (await pmQuotes([meta.token], 1500)).get(meta.token);
+    if (!qt) return 'No live price for this market right now.';
+    return null;
+  }
+  const m = pmMarket(q.market);
+  if (!m?.tokens || !predUniverse(r).some((x) => x.marketId === q.market)) return 'That market is not traded in this room now.';
+  const qt = (await pmQuotes([m.tokens[q.outcome]], 1500)).get(m.tokens[q.outcome]);
+  if (!qt) return 'No live price for this market right now.';
+  if (!(qt.ask >= 0.01 && qt.ask <= 0.99)) return 'This side is all but decided, so it can’t be bought.';
+  const book = paperBook(r.pda, wallet, await predMarks(r, [wallet], k, false));
+  if (q.usd! > book.free + 1e-6) return `Not enough cash: $${Math.max(0, book.free).toFixed(2)} is free.`;
+  return null;
+}
+async function predDo(row: RoomRow, wallet: string, q: PredReq, sig: string): Promise<string> {
+  const k = Math.floor((now() - row.start_ts) / row.round_secs);
+  const sym = predSym(q.market, q.outcome);
+  const marks = await predMarks(row, [wallet], k, false);
+  const book = paperBook(row.pda, wallet, marks);
+  db.prepare('INSERT INTO equity (room, round, wallet, start, peak) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING').run(row.pda, k, wallet, book.equity, startOf(row.pda));
+  liveCache.clear();
+  if (q.act === 'sell') {
+    const meta = predMeta(sym)!;
+    const qt = (await pmQuotes([meta.token], 1500)).get(meta.token);
+    if (!qt) throw new Error('Recorded on devnet but not filled: no live price.');
+    const held = db.prepare('SELECT size FROM paper_pos WHERE room = ? AND wallet = ? AND symbol = ?').get(row.pda, wallet, sym) as { size: number } | undefined;
+    if (!held) throw new Error('Recorded on devnet but not filled: the position is gone.');
+    if (q.px != null && qt.bid < q.px - 0.03) throw new Error(`Recorded on devnet but not filled: the price moved from ${(q.px * 100).toFixed(1)}¢ to ${(qt.bid * 100).toFixed(1)}¢. Place it again.`);
+    const shares = q.frac! >= 0.999 ? held.size : held.size * q.frac!;
+    paperFill(row.pda, wallet, k, sym, -shares, qt.bid, 1, 'order', sig, 0);
+    return `Sold ${shares.toFixed(2)} ${meta.label} at ${(qt.bid * 100).toFixed(1)}¢ for $${(shares * qt.bid).toFixed(2)}.`;
+  }
+  const m = pmMarket(q.market)!;
+  const qt = (await pmQuotes([m.tokens![q.outcome]], 1500)).get(m.tokens![q.outcome]);
+  if (!qt) throw new Error('Recorded on devnet but not filled: no live price for this market right now.');
+  if (q.px != null && qt.ask > q.px + 0.03) throw new Error(`Recorded on devnet but not filled: the price moved from ${(q.px * 100).toFixed(1)}¢ to ${(qt.ask * 100).toFixed(1)}¢. Place it again.`);
+  // checked again with no await before the fill, so two orders sent together can't both spend the same cash
+  const fresh = paperBook(row.pda, wallet, marks);
+  if (q.usd! > fresh.free + 1e-6) throw new Error(`Recorded on devnet but not filled: $${Math.max(0, fresh.free).toFixed(2)} is free.`);
+  rememberPred(m, q.outcome);
+  const shares = q.usd! / qt.ask;
+  paperFill(row.pda, wallet, k, sym, shares, qt.ask, 1, 'order', sig, 0);
+  return `Bought ${shares.toFixed(2)} ${q.outcome === 0 ? m.yesLabel ?? 'Yes' : m.noLabel ?? 'No'} at ${(qt.ask * 100).toFixed(1)}¢.`;
 }
 
 /** picks go to the next round to start: before the room, round 1; during round n, round n+1 */
@@ -883,7 +1008,7 @@ async function roomView(row0: RoomRow, viewer?: string, pickKey?: string) {
   const r0 = row.start_ts + k * row.round_secs, r1 = r0 + row.round_secs;
   let live: Score[] | null = null;
   if (chain && !chain.settled && k < row.rounds && alive.length > 1 && t >= r0 && (row.mode === 1 || t < r1 + 600)) {
-    live = row.mode === 0 ? (row.paper ? cutTrading(await scorePaper(row, k, alive, t >= r1)).map((x) => ({ ...x, why: x.out ? (x.trades ? 'Would be out now' : 'No trade yet') : x.trades ? x.why : 'No trade yet' })) : await liveTrading(row, k, alive, Math.min(t, r1))) : (await scorePicks(row, k, alive)).s;
+    live = row.paper || row.mode === 0 ? (row.paper ? cutTrading(await scorePaper(row, k, alive, t >= r1)).map((x) => ({ ...x, why: x.out ? (x.trades ? 'Would be out now' : 'No trade yet') : x.trades ? x.why : 'No trade yet' })) : await liveTrading(row, k, alive, Math.min(t, r1))) : (await scorePicks(row, k, alive)).s;
   }
   // picks stay hidden until the round they are for has started
   const myPick = viewer && pickKey && (db.prepare('SELECT key FROM pick_keys WHERE room = ? AND wallet = ?').get(row.pda, viewer) as { key: string } | undefined)?.key === pickKey ? (db.prepare('SELECT market, is_yes, title, usd, price, bet_sig FROM picks WHERE room = ? AND round = ? AND wallet = ?').get(row.pda, pickRound(row), viewer) as any) : null;
@@ -893,7 +1018,7 @@ async function roomView(row0: RoomRow, viewer?: string, pickKey?: string) {
   const c0 = row.start_ts + kc * row.round_secs;
   return {
     pda: row.pda, title: row.title, mode: row.mode === 0 ? 'trading' : 'picks', entry: row.entry, maxPlayers: row.max_players, private: !!row.private,
-    startTs: row.start_ts, hostStart: !!row.host_start, paper: !!row.paper, realBets: !!row.real_bets, markets: roomMarkets(row), category: row.pick_cat, roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
+    startTs: row.start_ts, hostStart: !!row.host_start, paper: !!row.paper, bankroll: row.bankroll ?? PAPER_START, realBets: !!row.real_bets, markets: roomMarkets(row), category: row.pick_cat, roundSecs: row.round_secs, rounds: row.rounds, endTs: row.end_ts, creator: row.creator, status,
     players: entries.map((e) => ({ wallet: e.player, claimed: e.claimed, alive: alive.includes(e.player), ...(db.prepare('SELECT 1 FROM bots WHERE room = ? AND wallet = ?').get(row.pda, e.player) ? { bot: true } : {}) })),
     pot: chain ? chain.entryFee * chain.players : 0, round: t >= row.end_ts ? Math.min(k, row.rounds) : kc, roundStart: c0, roundEnd: c0 + row.round_secs,
     results: rounds, live, winners: chain?.winners ?? [], amounts: chain?.amounts ?? [], payout: chain?.payout ?? [], settleDeadline: chain?.settleDeadline ?? null,
@@ -982,7 +1107,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
     const pv = /^\/api\/arena\/paper\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(p);
     if (pv) {
       const row = roomRow(pv[1]);
-      if (!row?.paper) return bad('No such paper room.', 404);
+      if (!row?.paper || row.mode !== 0) return bad('No such paper room.', 404);
       const m = await paperMarks();
       const markets = [...m.entries()].map(([symbol, mark]) => ({ symbol, mark }));
       const w = url.searchParams.get('wallet');
@@ -992,7 +1117,35 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const orders = db.prepare('SELECT id, symbol, side, usd, lev, price, tp, sl, sig, created_ms FROM paper_orders WHERE room = ? AND wallet = ? ORDER BY id DESC').all(row.pda, w);
       const tpsl = Object.fromEntries((db.prepare('SELECT symbol, tp, sl FROM paper_tpsl WHERE room = ? AND wallet = ?').all(row.pda, w) as { symbol: string; tp: number | null; sl: number | null }[]).map((x) => [x.symbol, { tp: x.tp, sl: x.sl }]));
       const pos = book.pos.map((x) => ({ ...x, liq: paperLiq(x.entry, x.size, x.lev), tp: tpsl[x.symbol]?.tp ?? null, sl: tpsl[x.symbol]?.sl ?? null }));
-      return ok({ markets, ...book, pos, start: PAPER_START, fills, orders });
+      return ok({ markets, ...book, pos, start: startOf(row.pda), fills, orders });
+    }
+
+    const prv = /^\/api\/arena\/pred\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(p);
+    if (prv) {
+      const row = roomRow(prv[1]);
+      if (!row?.paper || row.mode !== 1) return bad('No such prediction room.', 404);
+      if (limited(`pred:${ipOf(req)}`, 120, 60_000)) return bad('Too many requests. Slow down a little.', 429);
+      const uni = predUniverse(row);
+      const q = await predQuotesShared(row.pda, uni.flatMap((m) => m.tokens!));
+      const side = (tok: string) => { const x = q.get(tok); return x ? { bid: x.bid, ask: x.ask } : null; };
+      const markets = uni.map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, icon: m.icon ?? null, closeTime: m.closeTime, startTime: m.startTime ?? null, volume: m.volume,
+        outcomes: [{ label: m.yesLabel ?? 'Yes', token: m.tokens![0], ...side(m.tokens![0]) }, { label: m.noLabel ?? 'No', token: m.tokens![1], ...side(m.tokens![1]) }] }));
+      const w = url.searchParams.get('wallet');
+      const start = startOf(row.pda);
+      if (!isKey(w)) return ok({ markets, start });
+      const k = Math.max(0, Math.min(row.rounds - 1, Math.floor((now() - row.start_ts) / row.round_secs)));
+      const marks = await predMarks(row, [w], k, false);
+      const book = paperBook(row.pda, w, marks);
+      const pos = book.pos.map((x) => { const meta = predMeta(x.symbol); return { symbol: x.symbol, market: meta?.market, outcome: meta?.outcome, event: meta?.event, title: meta?.title, label: meta?.label, closeTime: meta?.close_ms, shares: x.size, avg: x.entry, mark: x.mark, value: x.size * x.mark, pnl: x.pnl, bid: meta ? q.get(meta.token)?.bid ?? null : null }; });
+      const eq = db.prepare('SELECT start FROM equity WHERE room = ? AND round = ? AND wallet = ?').get(row.pda, k, w) as { start: number | null } | undefined;
+      const fills = (db.prepare('SELECT symbol, size, price, round, at_ms, kind, sig FROM paper_fills WHERE room = ? AND wallet = ? ORDER BY id DESC LIMIT 50').all(row.pda, w) as any[]).map((f) => ({ ...f, label: predMeta(f.symbol)?.label, title: predMeta(f.symbol)?.title, event: predMeta(f.symbol)?.event }));
+      return ok({ markets, start, cash: book.equity - book.used, equity: book.equity, roundStart: eq?.start ?? null, pos, fills });
+    }
+    if (p === '/api/arena/pred/history') {
+      if (limited(`hist:${ipOf(req)}`, 60, 60_000)) return bad('Too many requests. Slow down a little.', 429);
+      const tok = url.searchParams.get('token') ?? '';
+      if (!/^\d{10,90}$/.test(tok)) return bad('Bad token.');
+      return ok({ history: await pmHistory(tok, url.searchParams.get('interval') === '1d' ? '1d' : '6h') });
     }
     const mk = /^\/api\/arena\/markets\/([1-9A-HJ-NP-Za-km-z]{32,44})$/.exec(p);
     if (mk) {
@@ -1154,11 +1307,51 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
     }
 
     // paper trading on devnet: every action is a memo transaction the player signs; Opposite pays the fee
+
+    if (p === '/api/arena/pred/build') {
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
+      if (limited(`build:${b.wallet}`, 40, 60_000) || limited(`build:${ipOf(req)}`, 120, 60_000)) return bad('Too many orders in a minute. Slow down a little.', 429);
+      const row = isKey(b.room) ? roomRow(b.room) : undefined;
+      if (!row?.paper || row.mode !== 1) return bad('No such prediction room.', 404);
+      const q = predReqOf(b);
+      if (typeof q === 'string') return bad(q);
+      const why = await predCheck(row, b.wallet, q);
+      if (why) return bad(why);
+      const m = pmMarket(q.market), meta = predMeta(predSym(q.market, q.outcome));
+      const label = meta?.label ?? (q.outcome === 0 ? m?.yesLabel : m?.noLabel) ?? (q.outcome === 0 ? 'Yes' : 'No');
+      const name = (meta?.title ?? m?.title ?? q.market).slice(0, 90);
+      const tok = meta?.token ?? m?.tokens?.[q.outcome];
+      const qt0 = tok ? (await pmQuotes([tok], 1500)).get(tok) : undefined;
+      if (qt0) q.px = q.act === 'buy' ? qt0.ask : qt0.bid;
+      const nonce = randomBytes(8).toString('hex');
+      const what = q.act === 'buy' ? `Buy ${label} $${q.usd} · ${name}` : `Sell ${Math.round(q.frac! * 100)}% ${label} · ${name}`;
+      const memo = `Opposite prediction trade ${nonce}: ${what}. Virtual dollars on devnet.`;
+      const tx = await build([ix(MEMO, [[address(b.wallet), AccountRole.READONLY_SIGNER]], new TextEncoder().encode(memo))]);
+      db.prepare('DELETE FROM paper_pending WHERE expires_ms < ?').run(Date.now());
+      db.prepare('INSERT INTO paper_pending (nonce, room, wallet, json, expires_ms) VALUES (?, ?, ?, ?, ?)').run(nonce, row.pda, b.wallet, JSON.stringify({ kind: 'pred', ...q }), Date.now() + 120_000);
+      return ok({ tx, nonce, what });
+    }
+    if (p === '/api/arena/pred/order') {
+      if (!isKey(b.wallet)) return bad('Connect a wallet first.');
+      const row0 = isKey(b.room) ? roomRow(b.room) : undefined;
+      if (!row0?.paper || row0.mode !== 1) return bad('No such prediction room.', 404);
+      const raw = Buffer.from(String(b.tx ?? ''), 'base64');
+      if (raw.length < 100 || raw.length > 1232 || feePayerOf(raw) !== (await resolverKey()).address || !raw.includes(Buffer.from(String(b.nonce)))) return bad('This is not the transaction built for that order.');
+      const pend = db.prepare("DELETE FROM paper_pending WHERE nonce = ? AND room = ? AND wallet = ? AND json LIKE '%\"kind\":\"pred\"%' RETURNING json, expires_ms").get(String(b.nonce ?? ''), row0.pda, b.wallet) as { json: string; expires_ms: number } | undefined;
+      if (!pend || pend.expires_ms < Date.now()) return bad('That order expired. Place it again.');
+      const q = JSON.parse(pend.json) as PredReq;
+      const sig = await sendRaw(raw.toString('base64'));
+      const { room: chain } = await chainState(row0.pda);
+      const row = syncStart(row0, chain);
+      const why = await predCheck(row, b.wallet, q);
+      if (why) return bad(`Recorded on devnet but not filled: ${why}`);
+      return ok({ signature: sig, message: await predDo(row, b.wallet, q, sig) });
+    }
     if (p === '/api/arena/paper/build') {
       if (!isKey(b.wallet)) return bad('Connect a wallet first.');
       if (limited(`build:${b.wallet}`, 30, 60_000) || limited(`build:${ipOf(req)}`, 90, 60_000)) return bad('Too many orders in a minute. Slow down a little.', 429);
       const row = isKey(b.room) ? roomRow(b.room) : undefined;
-      if (!row?.paper) return bad('No such paper room.', 404);
+      if (!row?.paper || row.mode !== 0) return bad('No such paper room.', 404);
       const q = paperReqOf(b);
       if (typeof q === 'string') return bad(q);
       const why = await paperCheck(row, b.wallet, q);
@@ -1174,11 +1367,11 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
     if (p === '/api/arena/paper/order') {
       if (!isKey(b.wallet)) return bad('Connect a wallet first.');
       const row0 = isKey(b.room) ? roomRow(b.room) : undefined;
-      if (!row0?.paper) return bad('No such paper room.', 404);
+      if (!row0?.paper || row0.mode !== 0) return bad('No such paper room.', 404);
       const raw = Buffer.from(String(b.tx ?? ''), 'base64');
       if (raw.length < 100 || raw.length > 1232 || feePayerOf(raw) !== (await resolverKey()).address || !raw.includes(Buffer.from(String(b.nonce)))) return bad('This is not the transaction built for that order.');
       // taken in one statement: two requests with the same nonce can't both get it
-      const pend = db.prepare("DELETE FROM paper_pending WHERE nonce = ? AND room = ? AND wallet = ? AND json NOT LIKE '%\"kind\":\"pick\"%' RETURNING json, expires_ms").get(String(b.nonce ?? ''), row0.pda, b.wallet) as { json: string; expires_ms: number } | undefined;
+      const pend = db.prepare("DELETE FROM paper_pending WHERE nonce = ? AND room = ? AND wallet = ? AND json NOT LIKE '%\"kind\":\"pick\"%' AND json NOT LIKE '%\"kind\":\"pred\"%' RETURNING json, expires_ms").get(String(b.nonce ?? ''), row0.pda, b.wallet) as { json: string; expires_ms: number } | undefined;
       if (!pend || pend.expires_ms < Date.now()) return bad('That order expired. Place it again.');
       const q = JSON.parse(pend.json) as PaperReq;
       // the chain checks the player's signature: an unsigned or forged transaction never lands
@@ -1259,9 +1452,12 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       // real-money rooms stay off while the product is a devnet demo (REAL_MODE=1 turns them on)
       if (b.paper === false && !REAL_MODE) return bad('Real-money rooms are off in this demo. Create a demo room.');
       // demo unless real money is asked for explicitly (and switched on)
-      const paper = mode === 0 && !(REAL_MODE && b.paper === false);
+      // demo rooms trade virtual dollars: perps at Phoenix prices, predictions at Polymarket's order book
+      const paper = !(REAL_MODE && b.paper === false);
       const realBets = mode === 1 && REAL_MODE && b.paper === false;
       const pickCat = mode === 1 && ['crypto', 'sports', 'live'].includes(String(b.category)) ? String(b.category) : null;
+      const bankroll = b.bankroll == null ? PAPER_START : Number(b.bankroll);
+      if (!BANKROLLS.includes(bankroll)) return bad('Starting balance is $1,000, $10,000, $100,000 or $1,000,000.');
       if (limited(`create:${ipOf(req)}`, 15, 3_600_000) || limited(`create:${b.wallet}`, 15, 3_600_000)) return bad('Too many rooms created in the last hour. Try again later.', 429);
       if ((db.prepare('SELECT COUNT(*) n FROM rooms WHERE creator = ? AND settle_sig IS NULL AND end_ts > ?').get(b.wallet, now()) as { n: number }).n >= 10) return bad('You have 10 rooms open already. Let some finish first.');
       let marketsJson: string | null = null;
@@ -1275,13 +1471,12 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const grid = mode === 1 ? (roundSecs <= 3600 && 3600 % roundSecs === 0 ? roundSecs : roundSecs % 3600 === 0 ? 3600 : 0) : 0;
       const rawStart = now() + (hostStart ? 86400 : Math.round(Number(b.startInMins) * 60));
       const startTs = grid ? Math.ceil(rawStart / grid) * grid : rawStart;
-      if (hostStart && mode === 1) return bad('Picks rooms start at a set time, so everyone can pick for round 1.');
       if (String(b.payout) === 'even' && maxPlayers > 14) return bad('An even split pays at most 14 players: pick a payout table for bigger rooms.');
       if (!(entry >= 1 && entry <= 1000)) return bad('Entry must be between 1 and 1,000 test dollars.');
       if (!(maxPlayers >= 2 && maxPlayers <= 64)) return bad('A room takes 2 to 64 players.');
       const quick = b.unlisted === true; // test rooms only: short rounds to run a whole room in minutes
-      const minRound = quick ? (mode === 0 ? 120 : 300) : mode === 0 || !pickCat || pickCat === 'crypto' ? 15 * 60 : 3600;
-      if (!(roundSecs >= minRound && roundSecs <= 7 * 86400)) return bad(mode === 0 ? 'Rounds last 15 minutes to 7 days.' : minRound < 3600 ? 'Picks rounds last 15 minutes to 7 days.' : 'Sports picks rounds last 1 hour to 7 days.');
+      const minRound = quick ? 120 : 15 * 60;
+      if (!(roundSecs >= minRound && roundSecs <= 7 * 86400)) return bad('Rounds last 15 minutes to 7 days.');
       if (!(rounds >= 1 && rounds <= 10)) return bad('1 to 10 rounds.');
       if (!hostStart && !(Number(b.startInMins) >= 2 && Number(b.startInMins) <= 7 * 1440)) return bad('The room starts 2 minutes to 7 days from now.');
       // payout by place: winner takes all, top 3 (50/30/20), or split evenly among whoever is left
@@ -1301,6 +1496,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       ], u8s(disc('create_room'), args))]);
       db.prepare(`INSERT OR REPLACE INTO rooms (pda, id, creator, title, mode, entry, max_players, private, pass, start_ts, round_secs, rounds, end_ts, created_ms, host_start, paper, real_bets, markets, unlisted, pick_cat)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(roomA, id.toString(), b.wallet, title, mode, entry, maxPlayers, pass ? 1 : 0, pass ? hashPass(pass) : null, startTs, roundSecs, rounds, endTs, Date.now(), hostStart ? 1 : 0, paper ? 1 : 0, realBets ? 1 : 0, marketsJson, b.unlisted === true ? 1 : 0, pickCat);
+      db.prepare('UPDATE rooms SET bankroll = ? WHERE pda = ?').run(bankroll, roomA);
       return ok({ tx, room: roomA });
     }
 
@@ -1372,7 +1568,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
     if (p === '/api/arena/pick/build' || p === '/api/arena/pick/order') {
       if (!isKey(b.wallet)) return bad('Connect a wallet first.');
       const row = isKey(b.room) ? roomRow(b.room) : undefined;
-      if (!row || row.mode !== 1) return bad('No such picks room.', 404);
+      if (!row || row.mode !== 1 || row.paper) return bad('No such picks room.', 404);
       if (row.real_bets) return bad('In this room a pick is a real bet: place it from the room.');
       const check = async (market: string): Promise<string | { k: number; m: NonNullable<ReturnType<typeof pmMarket>> }> => {
         const { entries } = await chainState(row.pda);

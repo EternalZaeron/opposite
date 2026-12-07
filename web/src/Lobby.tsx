@@ -9,7 +9,7 @@ type Show = 'upcoming' | 'running' | 'finished';
 export const STATE: Record<Room['status'], string> = {
   open: 'Registering', live: 'Running', ending: 'Paying out', settled: 'Finished', cancelled: 'Cancelled', void: 'Did not start', pending: 'Starting',
 };
-export const gameName = (m: Room['mode'], paper = false, realBets = false) => (m === 'trading' ? (paper ? 'Demo perps' : 'Real perps') : realBets ? 'Real picks' : 'Picks');
+export const gameName = (m: Room['mode'], paper = false, realBets = false) => (m === 'trading' ? (paper ? 'Demo perps' : 'Real perps') : realBets ? 'Real picks' : paper ? 'Predictions' : 'Picks');
 
 export function Lobby({ wallet }: { wallet: WalletState }) {
   const [data, reload] = usePoll<{ rooms: Room[] }>('/api/arena/rooms', 15_000);
@@ -67,7 +67,7 @@ export function Lobby({ wallet }: { wallet: WalletState }) {
         <div className="fgroup">
           <div className="fgroup-t">Game</div>
           {(['all', 'trading', 'picks'] as Filter[]).map((g) => (
-            <button key={g} className={`fopt${game === g ? ' on' : ''}`} onClick={() => setGame(g)}>{g === 'all' ? 'All games' : g === 'trading' ? 'Perps trading' : 'Prediction picks'}</button>
+            <button key={g} className={`fopt${game === g ? ' on' : ''}`} onClick={() => setGame(g)}>{g === 'all' ? 'All games' : g === 'trading' ? 'Perps trading' : 'Prediction markets'}</button>
           ))}
         </div>
         {wallet.pubkey && (
@@ -131,7 +131,7 @@ function Peek({ r, wallet, now }: { r: Room; wallet: WalletState; now: number })
   return (
     <div className="peek-in">
       <div className="peek-h">
-        <div className="peek-game">{r.mode === 'trading' ? 'Perps trading · Phoenix' : 'Prediction picks'}{r.private && <> · <Lock /> password</>}</div>
+        <div className="peek-game">{r.mode === 'trading' ? 'Perps trading · Phoenix' : r.paper ? 'Prediction markets' : 'Prediction picks'}{r.private && <> · <Lock /> password</>}</div>
         <h2>{r.title}</h2>
         <div className="peek-when">{r.status === 'open' && r.hostStart ? 'Starts when the host starts it' : r.status === 'open' ? <>Starts {startLabel(r.startTs)} · in <b className="num">{clock(r.startTs - now)}</b></> : STATE[r.status]}</div>
       </div>
@@ -165,12 +165,12 @@ function Peek({ r, wallet, now }: { r: Room; wallet: WalletState; now: number })
 
 function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose: () => void; onDone: (pda: string) => void }) {
   const [made, setMade] = useState<string | null>(null);
-  const [f, setF] = useState({ title: '', mode: 'trading' as 'trading' | 'picks', entry: 10, maxPlayers: 9, roundMins: 30, rounds: 3, startInMins: 15, password: '', payout: 'top3', paper: true, anyMarket: true, markets: [] as string[], category: '' as '' | 'crypto' | 'sports' | 'live' });
+  const [f, setF] = useState({ title: '', mode: 'trading' as 'trading' | 'picks', entry: 10, maxPlayers: 9, roundMins: 30, rounds: 3, startInMins: 15, password: '', payout: 'top3', paper: true, anyMarket: true, markets: [] as string[], category: '' as '' | 'crypto' | 'sports' | 'live', bankroll: 10000 });
   const [mq, setMq] = useState('');
   const [dm] = usePoll<{ markets: DeskMarket[] }>(f.mode === 'trading' ? '/api/arena/desk/markets' : null, 60_000);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const lengths = f.mode === 'trading' ? [15, 30, 60, 240, 1440] : f.category === 'sports' || f.category === 'live' ? [60, 120, 240, 720, 1440, 4320] : [15, 60, 240, 720, 1440, 4320];
+  const lengths = f.mode === 'trading' ? [15, 30, 60, 240, 1440] : [15, 30, 60, 240, 720, 1440, 4320];
   useEffect(() => { if (!lengths.includes(f.roundMins)) setF((x) => ({ ...x, roundMins: lengths[0] })); }, [f.mode, f.category]); // eslint-disable-line
   const num = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setF({ ...f, [k]: Number(e.target.value) });
   const pool = f.entry * f.maxPlayers;
@@ -194,7 +194,7 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
           <div className="fl span2"><span>Game</span>
             <div className="seg">
               <button className={f.mode === 'trading' ? 'on' : ''} onClick={() => setF({ ...f, mode: 'trading' })}>Perps trading</button>
-              <button className={f.mode === 'picks' ? 'on' : ''} onClick={() => setF({ ...f, mode: 'picks', startInMins: f.startInMins === 0 ? 15 : f.startInMins })}>Prediction picks</button>
+              <button className={f.mode === 'picks' ? 'on' : ''} onClick={() => setF({ ...f, mode: 'picks', startInMins: f.startInMins })}>Prediction markets</button>
             </div>
           </div>
           {REAL_MODE && (
@@ -210,8 +210,8 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
               <div className="seg">
                 {([['', 'Any'], ['crypto', 'Crypto'], ['sports', 'Sports'], ['live', 'Live sports']] as const).map(([v, t]) => <button key={v} className={f.category === v ? 'on' : ''} onClick={() => setF({ ...f, category: v })}>{t}</button>)}
               </div>
-              {f.category === 'live' && <span className="faint">Games already being played when you pick. Short rounds (1–3 hours) fit best.</span>}
-              {f.category === 'crypto' && <span className="faint">With 15-minute or 1-hour rounds, each round is BTC, ETH, SOL or XRP up or down over exactly that window. Longer rounds add price-level markets.</span>}
+              {f.category === 'live' && <span className="faint">Games being played right now: trade the score as it changes.</span>}
+              {f.category === 'crypto' && <span className="faint">BTC, ETH, SOL and XRP up or down over 5-minute, 15-minute, hourly and 4-hour windows, plus price-level markets.</span>}
             </div>
           )}
           {f.mode === 'trading' && (
@@ -237,7 +237,8 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
           <label className="fl"><span>Seats</span><input className="num" type="number" min={2} max={64} value={f.maxPlayers} onChange={num('maxPlayers')} /></label>
           <label className="fl"><span>Rounds</span><input className="num" type="number" min={1} max={10} value={f.rounds} onChange={num('rounds')} /></label>
           <label className="fl"><span>Round length</span><select value={f.roundMins} onChange={num('roundMins')}>{lengths.map((m) => <option key={m} value={m}>{len(m * 60)}</option>)}</select></label>
-          <label className="fl"><span>Starts</span><select value={f.startInMins} onChange={num('startInMins')}>{STARTS.filter(([m]) => m !== 0 || f.mode === 'trading').map(([m, t]) => <option key={m} value={m}>{t}</option>)}</select></label>
+          <label className="fl"><span>Starts</span><select value={f.startInMins} onChange={num('startInMins')}>{STARTS.map(([m, t]) => <option key={m} value={m}>{t}</option>)}</select></label>
+          <label className="fl"><span>Starting balance</span><select value={f.bankroll} onChange={num('bankroll')}>{[1000, 10000, 100000, 1000000].map((v) => <option key={v} value={v}>{money(v)} virtual</option>)}</select></label>
           <label className="fl"><span>Password</span><input type="password" autoComplete="new-password" placeholder="none: anyone with the link" value={f.password} onChange={(e) => setF({ ...f, password: e.target.value })} /></label>
           <div className="fl span2"><span>Payouts</span>
             <div className="payopts">
@@ -247,8 +248,8 @@ function CreateRoom({ wallet, onClose, onDone }: { wallet: WalletState; onClose:
         </div>
         <p className="fnote">
           {f.mode === 'trading'
-            ? f.paper ? 'Demo on devnet: everyone gets a virtual $10,000 and trades perps here at Phoenix live prices, with market and limit orders, take-profit, stop and leverage up to each market’s max. Every order is a devnet transaction the player signs. Each round, players are ranked by the change in their equity over that round. No trade in a round means out. The bottom half is out.' : 'Real money: players trade Phoenix perps from the room with their own USDC, and only orders placed in the room count. Each round, players are ranked by the result of those orders over exactly that round, closed and open, less fees, against the most their Phoenix account held. No trade in a round means out. The bottom half is out.'
-            : f.paper ? 'Demo on devnet: before each round, every player bets a virtual stake on a side of a prediction market that ends inside it, at its live price. Each bet is a devnet transaction the player signs. A wrong pick or no pick means out. If everyone misses, everyone stays.' : 'Real bets: before each round, every player buys a side of a prediction market that ends inside it, with their own USDC through Jupiter (from $5). The bet only counts once it has landed on Solana, and you keep what it pays. A wrong pick or no pick means out. If everyone misses, everyone stays.'}
+            ? f.paper ? `Demo on devnet: everyone gets a virtual ${money(f.bankroll)} and trades perps here at Phoenix live prices, with market and limit orders, take-profit, stop and leverage up to each market’s max. Every order is a devnet transaction the player signs. Each round, players are ranked by the change in their equity over that round. No trade in a round means out. The bottom half is out.` : 'Real money: players trade Phoenix perps from the room with their own USDC, and only orders placed in the room count. Each round, players are ranked by the result of those orders over exactly that round, closed and open, less fees, against the most their Phoenix account held. No trade in a round means out. The bottom half is out.'
+            : f.paper ? `Demo on devnet: everyone gets a virtual ${money(f.bankroll)} and trades prediction markets here at the live order book: buy and sell either side any time, as often as they like. A market that closes pays $1 a share to the winning side. Every order is a devnet transaction the player signs. Each round, players are ranked by the change in their equity; no trade in a round means out, and the bottom half is out.` : 'Real bets: before each round, every player buys a side of a prediction market that ends inside it, with their own USDC through Jupiter (from $5). The bet only counts once it has landed on Solana, and you keep what it pays. A wrong pick or no pick means out. If everyone misses, everyone stays.'}
           {' '}With every seat taken the prize pool is <b className="num">{money(pool)}</b>.
         </p>
         {(problem || err) && <p className="ferr">{problem ?? err}</p>}

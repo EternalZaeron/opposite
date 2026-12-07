@@ -21,11 +21,14 @@ export async function phoenixFills(wallet: string): Promise<PhoenixFill[]> {
   return v;
 }
 
-export interface PmMarket { marketId: string; eventTitle: string; title: string; yesLabel: string; noLabel: string; closeTime: number; icon?: string; category: string; volume: number; /** Polymarket's price of the first outcome, 0..1 */ yesPrice: number | null; /** crypto, sports; live = the game is being played right now */ kinds: PickCat[]; /** when the market's window opens (up/down markets), unix seconds */ startTime?: number }
+export interface PmMarket { /** CLOB token ids of the two outcomes */ tokens?: [string, string]; marketId: string; eventTitle: string; title: string; yesLabel: string; noLabel: string; closeTime: number; icon?: string; category: string; volume: number; /** Polymarket's price of the first outcome, 0..1 */ yesPrice: number | null; /** crypto, sports; live = the game is being played right now */ kinds: PickCat[]; /** when the market's window opens (up/down markets), unix seconds */ startTime?: number }
 export type PickCat = 'crypto' | 'sports' | 'live';
 const CRYPTO = /\b(bitcoin|btc|ethereum|eth|solana|sol|xrp|ripple|dogecoin|doge|crypto|bnb|hyperliquid|hype|cardano|ada|litecoin|ltc|memecoin|stablecoin|microstrategy)\b/i;
 let markets = new Map<string, PmMarket>();
 
+function tokensOf(m: any): [string, string] | undefined {
+  try { const t = JSON.parse(m.clobTokenIds ?? '[]'); return t.length === 2 ? [String(t[0]), String(t[1])] : undefined; } catch { return undefined; }
+}
 /** sports (and esports) games carry a game id or a market type; crypto shows in its series or its question */
 function kindsOf(m: any, ev: any): PickCat[] {
   const k: PickCat[] = [];
@@ -51,7 +54,7 @@ async function refresh() {
       next.set(`POLY-${m.id}`, {
         marketId: `POLY-${m.id}`, eventTitle: ev?.title ?? m.question, title: m.groupItemTitle || m.question, yesLabel: outs[0], noLabel: outs[1],
         closeTime: Date.parse(m.endDate), icon: m.icon || m.image || undefined, category: ev?.category ?? m.category ?? '', volume: Number(m.volume24hr) || 0, yesPrice: px[0] > 0 && px[0] < 1 ? px[0] : null,
-        kinds: kindsOf(m, ev),
+        kinds: kindsOf(m, ev), tokens: tokensOf(m),
       });
     }
     if (rows.length < 500) break;
@@ -92,7 +95,7 @@ async function refreshUpDown() {
       next.set(`POLY-${m.id}`, {
         marketId: `POLY-${m.id}`, eventTitle: ev.title ?? m.question, title: m.question, yesLabel: outs[0], noLabel: outs[1],
         closeTime: Date.parse(m.endDate), icon: m.icon || ev.icon || undefined, category: 'crypto', volume: Number(m.volume24hr) || 0,
-        yesPrice: px[0] > 0 && px[0] < 1 ? px[0] : null, kinds: ['crypto'], startTime: start > 0 ? start / 1000 : undefined,
+        yesPrice: px[0] > 0 && px[0] < 1 ? px[0] : null, kinds: ['crypto'], startTime: start > 0 ? start / 1000 : undefined, tokens: tokensOf(m),
       });
     }
   }
@@ -116,3 +119,38 @@ export async function pmLivePrice(id: string): Promise<number | null> {
 }
 /** up/down windows first by when they close (the next one is the one to pick), then everything else by volume */
 export const pmMarkets = () => [...[...updown.values()].sort((a, b) => a.closeTime - b.closeTime), ...[...markets.values()].filter((m) => !updown.has(m.marketId)).sort((a, b) => b.volume - a.volume)];
+
+// ---- live order-book quotes (public CLOB reads): what a buy pays (ask) and a sell gets (bid) ----
+const CLOB = 'https://clob.polymarket.com';
+export interface Quote { bid: number; ask: number; at: number }
+const quotes = new Map<string, Quote>();
+export async function pmQuotes(tokens: string[], maxAgeMs = 2500): Promise<Map<string, Quote>> {
+  const need = [...new Set(tokens)].filter((t) => !(Date.now() - (quotes.get(t)?.at ?? 0) < maxAgeMs));
+  for (let i = 0; i < need.length; i += 80) {
+    const chunk = need.slice(i, i + 80);
+    const r = await fetch(`${CLOB}/prices`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(chunk.flatMap((t) => [{ token_id: t, side: 'BUY' }, { token_id: t, side: 'SELL' }])), signal: AbortSignal.timeout(6000) }).catch(() => null);
+    const j: any = r?.ok ? await r.json().catch(() => null) : null;
+    for (const t of chunk) {
+      const a = Number(j?.[t]?.BUY), b = Number(j?.[t]?.SELL);
+      if (a > 0 && b > 0) quotes.set(t, { bid: Math.min(a, b), ask: Math.max(a, b), at: Date.now() });
+    }
+  }
+  if (quotes.size > 20_000) quotes.clear();
+  // only quotes this fresh: a book that went away (a goal, a resolution) must not be traded at its old price
+  const fresh = Math.max(maxAgeMs, 3000) + 1000;
+  const out = new Map<string, Quote>();
+  for (const t of tokens) { const x = quotes.get(t); if (x && Date.now() - x.at <= fresh) out.set(t, x); }
+  return out;
+}
+/** a token's price over the last hours, one point a minute, for the chart */
+const hist = new Map<string, { at: number; v: { t: number; p: number }[] }>();
+export async function pmHistory(token: string, interval = '6h'): Promise<{ t: number; p: number }[]> {
+  const key = `${token}:${interval}`, hit = hist.get(key);
+  if (hit && Date.now() - hit.at < 30_000) return hit.v;
+  if (hist.size > 2000) hist.clear();
+  const r = await fetch(`${CLOB}/prices-history?market=${encodeURIComponent(token)}&interval=${interval}&fidelity=1`, { signal: AbortSignal.timeout(8000) }).catch(() => null);
+  const j: any = r?.ok ? await r.json().catch(() => null) : null;
+  const v = (j?.history ?? []).map((x: any) => ({ t: Number(x.t), p: Number(x.p) })).filter((x: any) => x.t > 0 && x.p >= 0);
+  hist.set(key, { at: Date.now(), v });
+  return v;
+}

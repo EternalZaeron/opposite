@@ -5,6 +5,7 @@ import { clock, explorer, len, money, payoutShares, place, post, short, signAndS
 import { Lock, STATE } from './Lobby';
 import { Chat } from './Chat';
 import { Desk } from './Desk';
+import { PredDesk } from './PredDesk';
 
 type Tab = 'standings' | 'payouts' | 'structure' | 'chat';
 
@@ -26,7 +27,7 @@ export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) 
         <a href="#/" className="back">Lobby</a>
         <div className="room-h">
           <div>
-            <div className="peek-game">{r.mode === 'trading' ? `${r.paper ? 'Demo perps · devnet' : 'Real perps · mainnet'} · ${!r.markets ? 'any Phoenix market' : r.markets.length === 1 ? `${r.markets[0]} only` : r.markets.join(', ')}` : r.realBets ? 'Prediction picks · real bets via Jupiter' : `Prediction picks · ${r.category === 'live' ? 'live sports only' : r.category ? `${r.category} only` : 'any market'}`}{r.private && <> · <Lock /> password</>}</div>
+            <div className="peek-game">{r.mode === 'trading' ? `${r.paper ? 'Demo perps · devnet' : 'Real perps · mainnet'} · ${!r.markets ? 'any Phoenix market' : r.markets.length === 1 ? `${r.markets[0]} only` : r.markets.join(', ')}` : r.realBets ? 'Prediction picks · real bets via Jupiter' : `${r.paper ? 'Prediction markets' : 'Prediction picks'} · ${r.category === 'live' ? 'live sports only' : r.category ? `${r.category} only` : 'any market'}`}{r.private && <> · <Lock /> password</>}</div>
             <h1>{r.title}</h1>
           </div>
           {clockFor ? (
@@ -47,7 +48,8 @@ export function RoomPage({ wallet, pda }: { wallet: WalletState; pda: string }) 
 
         <Actions r={r} wallet={wallet} now={now} reload={reload} />
         {r.mode === 'trading' && wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey && p.alive) && (r.status === 'open' || r.status === 'live') && <Desk room={r} wallet={wallet} />}
-        {r.mode === 'picks' && wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey && p.alive) && (r.status === 'open' || r.status === 'live') && <Picker wallet={wallet} room={r} onPicked={reload} now={now} />}
+        {r.mode === 'picks' && r.paper && wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey && p.alive) && (r.status === 'open' || r.status === 'live') && <PredDesk wallet={wallet} room={r} />}
+        {r.mode === 'picks' && !r.paper && wallet.pubkey && r.players.some((p) => p.wallet === wallet.pubkey && p.alive) && (r.status === 'open' || r.status === 'live') && <Picker wallet={wallet} room={r} onPicked={reload} now={now} />}
 
         <div className="tabs">
           {(['standings', 'payouts', 'structure'] as Tab[]).map((t) => <button key={t} className={tab === t ? 'on' : ''} onClick={() => setTab(t)}>{t[0].toUpperCase() + t.slice(1)}</button>)}
@@ -105,7 +107,7 @@ function Actions({ r, wallet, now, reload }: { r: Room; wallet: WalletState; now
       {r.status === 'ending' && (Date.now() / 1000 < r.endTs
         ? <span className="acts-note">Only one player is left, so the room is decided early. The Solana program pays out when the room’s time is up at {new Date(r.endTs * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}; Collect appears then.</span>
         : <span className="acts-note">The last round is done. Opposite is writing the winners to Solana; prizes can be collected once that lands.</span>)}
-      {me && r.status === 'live' && <span className="acts-note">{me.alive ? (r.mode === 'trading' ? (r.paper ? 'You’re in. Trade below before the round ends: no trade means out.' : 'You’re in. Trade on the Phoenix desk below before the round ends: only orders placed here count, and no trade means out.') : 'You’re in. Pick before the next round starts.') : 'You’re out of this room.'}</span>}
+      {me && r.status === 'live' && <span className="acts-note">{me.alive ? (r.mode === 'trading' ? (r.paper ? 'You’re in. Trade below before the round ends: no trade means out.' : 'You’re in. Trade on the Phoenix desk below before the round ends: only orders placed here count, and no trade means out.') : r.paper ? 'You’re in. Trade below before the round ends: no trade means out.' : 'You’re in. Pick before the next round starts.') : 'You’re out of this room.'}</span>}
       {myPlace >= 0 && r.status === 'settled' && !me?.claimed && <button className="btn gold" disabled={!!busy} onClick={() => act('claim', '/api/arena/claim')}>{busy === 'claim' ? 'Confirm…' : `Collect ${money(r.amounts[myPlace] ?? 0)} · ${place(myPlace)} place`}</button>}
       {myPlace >= 0 && me?.claimed && <span className="acts-note">You finished {place(myPlace)} and collected {money(r.amounts[myPlace] ?? 0)}.</span>}
       {canRefund && <button className="btn gold" disabled={!!busy} onClick={() => act('refund', '/api/arena/refund')}>{busy === 'refund' ? 'Confirm…' : `Take back your ${money(r.entry)}`}</button>}
@@ -129,7 +131,7 @@ function Standings({ r, me }: { r: Room; me: string | null }) {
   const last = (w: string) => cols[cols.length - 1]?.scores.get(w);
   const rows = r.status === 'settled' && r.winners.length
     ? [...r.players].sort((a, b) => { const ia = r.winners.indexOf(a.wallet), ib = r.winners.indexOf(b.wallet); return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || outAt(b.wallet) - outAt(a.wallet); })
-    : [...r.players].sort((a, b) => outAt(b.wallet) - outAt(a.wallet) || (last(b.wallet)?.out ? 0 : 1) - (last(a.wallet)?.out ? 0 : 1) || (r.mode === 'trading' ? (last(b.wallet)?.trades ? 1 : 0) - (last(a.wallet)?.trades ? 1 : 0) : 0) || (last(b.wallet)?.pct ?? 0) - (last(a.wallet)?.pct ?? 0));
+    : [...r.players].sort((a, b) => outAt(b.wallet) - outAt(a.wallet) || (last(b.wallet)?.out ? 0 : 1) - (last(a.wallet)?.out ? 0 : 1) || (r.mode === 'trading' || r.paper ? (last(b.wallet)?.trades ? 1 : 0) - (last(a.wallet)?.trades ? 1 : 0) : 0) || (last(b.wallet)?.pct ?? 0) - (last(a.wallet)?.pct ?? 0));
   return (
     <div className="stand" style={{ ['--cols' as string]: Math.max(1, cols.length) }}>
       <div className="stand-r stand-h"><span>#</span><span>Player</span>{cols.length ? cols.map((c) => <span key={c.round}>Round {c.round + 1}{c.live && <span className="live">live</span>}</span>) : <span>Round 1</span>}</div>
@@ -143,7 +145,7 @@ function Standings({ r, me }: { r: Room; me: string | null }) {
             {cols.length ? cols.map((c, ci) => {
               const s = c.scores.get(p.wallet);
               if (!s || ci > o) return <span key={c.round} className="faint">–</span>;
-              return <span key={c.round} className={`cell${s.out ? ' cut' : ''}`}><Cell s={s} mode={r.mode} /></span>;
+              return <span key={c.round} className={`cell${s.out ? ' cut' : ''}`}><Cell s={s} pnl={r.mode === 'trading' || r.paper} /></span>;
             }) : <span className="faint">{r.status === 'void' || r.status === 'cancelled' ? 'Did not start: everyone can take their buy-in back' : 'Waiting for the start'}</span>}
           </div>
         );
@@ -152,8 +154,8 @@ function Standings({ r, me }: { r: Room; me: string | null }) {
   );
 }
 
-function Cell({ s, mode }: { s: Score; mode: Room['mode'] }) {
-  if (mode === 'trading') {
+function Cell({ s, pnl }: { s: Score; pnl: boolean }) {
+  if (pnl) {
     if (!s.trades) return <span className="muted">{s.why ?? 'No trade'}</span>;
     const pct = Math.abs(s.pct ?? 0) < 0.005 ? 0 : s.pct ?? 0;
     return <><b className={`num ${pct > 0 ? 'up' : pct < 0 ? 'down' : ''}`}>{pct > 0 ? '+' : ''}{pct.toFixed(2)}%</b><small className="num"> {s.trades} {s.trades === 1 ? 'trade' : 'trades'}{s.out ? ' · out' : ''}</small></>;
@@ -196,14 +198,15 @@ function Structure({ r, now }: { r: Room; now: number }) {
             return (
               <tr key={i} className={cur ? 'cur' : now >= b ? 'done' : ''}>
                 <td className="num">{i + 1}{cur && <span className="live">now</span>}</td>{waiting ? <><td className="muted">{i === 0 ? 'At the start' : `+${len(i * r.roundSecs)}`}</td><td className="muted">+{len((i + 1) * r.roundSecs)}</td></> : <><td className="num">{startLabel(a)}</td><td className="num">{startLabel(b)}</td></>}
-                <td className="muted">{r.mode === 'trading' ? 'No trade, then the bottom half by return' : 'Wrong pick or no pick'}</td>
+                <td className="muted">{r.mode === 'trading' || r.paper ? 'No trade, then the bottom half by return' : 'Wrong pick or no pick'}</td>
               </tr>
             );
           })}
         </tbody>
       </table>
       <p className="pnote">{r.mode === 'trading'
-        ? r.paper ? 'Return = change in equity over the round (virtual $10,000 each, open positions at Phoenix mark prices, less fees). No trade in the round means out, then the bottom half by return.' : 'Return = change in the wallet’s Phoenix PnL over the round (closed and open, less fees and funding), divided by the most the account held during the round, so money added mid-round can’t inflate it. If nobody traded, everyone stays.'
+        ? r.paper ? `Return = change in equity over the round (virtual ${money(r.bankroll)} each, open positions at Phoenix mark prices, less fees). No trade in the round means out, then the bottom half by return.` : 'Return = change in the wallet’s Phoenix PnL over the round (closed and open, less fees and funding), divided by the most the account held during the round, so money added mid-round can’t inflate it. If nobody traded, everyone stays.'
+        : r.paper ? `Return = change in equity over the round (virtual ${money(r.bankroll)} each, open shares at the order book’s mid price; a closed market pays $1 a share to the winning side). No trade in the round means out, then the bottom half by return.`
         : 'Picks lock when the round starts and stay hidden until then. A market resolved 50-50 counts as void: the pick stays. If everyone misses, everyone stays.'}</p>
     </div>
   );
