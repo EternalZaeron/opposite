@@ -1131,7 +1131,7 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       // the price to beat only ever comes from Polymarket (its Chainlink opening price), never from another feed
       await Promise.all(uni.filter((m) => m.coin && m.priceToBeat == null && (m.startTime ?? Infinity) <= now()).map((m) => pmPriceToBeat(m)));
       const markets = uni.map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, icon: m.icon ?? null, closeTime: m.closeTime, startTime: m.startTime ?? null, volume: m.volume,
-        coin: m.coin ?? null, span: m.span ?? null, priceToBeat: m.priceToBeat ?? null,
+        coin: m.coin ?? null, span: m.span ?? null, priceToBeat: m.priceToBeat ?? null, live: m.kinds.includes('live'),
         outcomes: [{ label: m.yesLabel ?? 'Yes', token: m.tokens![0], ...side(m.tokens![0]) }, { label: m.noLabel ?? 'No', token: m.tokens![1], ...side(m.tokens![1]) }] }));
       const w = url.searchParams.get('wallet');
       const start = startOf(row.pda);

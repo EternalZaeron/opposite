@@ -574,3 +574,18 @@ button { cursor: pointer; }
   .pd-clock { margin-left: auto; }
   .dk-pos { overflow-x: auto; }
 }
+.pd-strip { display: flex; gap: 6px; overflow-x: auto; max-width: 100%; padding-bottom: 2px; scrollbar-width: thin; }
+.pd-strip button { flex: none; display: inline-flex; align-items: center; gap: 8px; max-width: 280px; border: 1px solid var(--line); background: transparent; color: var(--muted); font: 500 12.5px var(--sans); padding: 6px 12px 6px 8px; border-radius: 9px; }
+.pd-strip button img { width: 20px; height: 20px; border-radius: 5px; object-fit: cover; flex: none; }
+.pd-strip button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pd-strip button:hover { color: var(--text); }
+.pd-strip button.on { color: var(--text); background: var(--hover); }
+.pd-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--live); flex: none; }
+.pd-live { color: var(--live); }
+.pd-live::before { content: ''; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--live); margin-right: 8px; vertical-align: middle; animation: pdpulse 1.6s ease-in-out infinite; }
+@keyframes pdpulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .pd-live::before { animation: none; } }
+.pd-date { font-size: 22px !important; }
+.pd-out { flex-direction: column; align-items: center; gap: 2px; min-width: 0; padding: 10px 10px; }
+.pd-olabel { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; }
+.pd-out b { font-size: 16px; }

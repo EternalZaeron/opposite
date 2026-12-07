@@ -7,7 +7,7 @@ import { clock, explorer, money, post, toB64, usePoll, useNow, type Room } from 
 
 interface Outcome { label: string; token: string; bid?: number; ask?: number }
 interface PMarket {
-  marketId: string; event: string; title: string; icon: string | null; closeTime: number; startTime: number | null; volume: number; outcomes: [Outcome, Outcome];
+  marketId: string; event: string; title: string; icon: string | null; closeTime: number; startTime: number | null; volume: number; outcomes: [Outcome, Outcome]; live?: boolean;
   /** up/down markets: the coin, window length, opening price and the coin's price now */
   coin: string | null; span: string | null; priceToBeat: number | null;
 }
@@ -114,7 +114,16 @@ export function PredDesk({ room, wallet }: { room: Room; wallet: WalletState }) 
             ))}</div>
           </>
         )}
-        {!!others.length && (
+        {!hasWindows && (
+          <div className="pd-strip">{others.slice(0, 12).map((x) => (
+            <button key={x.marketId} className={x.marketId === m?.marketId ? 'on' : ''} onClick={() => pick(x.marketId)}>
+              {x.icon && <img src={x.icon} alt="" width={20} height={20} />}
+              <span>{x.event}</span>
+              {x.live && <i className="pd-dot" />}
+            </button>
+          ))}</div>
+        )}
+        {(hasWindows || others.length > 12) && !!others.length && (
           <div className="dk-pick-wrap">
             <button className={`pd-more${m && !m.coin ? ' on' : ''}`} onClick={() => setMenu(!menu)}>{hasWindows ? `Other markets (${others.length})` : `All markets (${others.length})`} <span className="dk-caret">▾</span></button>
             {menu && (
@@ -147,7 +156,9 @@ export function PredDesk({ room, wallet }: { room: Room; wallet: WalletState }) 
               <div className="pd-hstat"><span>Price to beat</span><b className="num">{m.priceToBeat != null ? usd(m.priceToBeat) : <span className="faint">{opens ? 'Set at the open' : 'Coming from the market'}</span>}</b></div>
             </>
           )}
-          <div className="pd-clock"><span>{opens ? 'Opens in' : 'Ends in'}</span><b className="num">{clock(opens || ends)}</b></div>
+          {m.coin ? <div className="pd-clock"><span>{opens ? 'Opens in' : 'Ends in'}</span><b className="num">{clock(opens || ends)}</b></div>
+            : m.live ? <div className="pd-clock"><span>Game</span><b className="pd-live">Live</b></div>
+            : <div className="pd-clock"><span>Closes</span><b className="pd-date">{new Date(m.closeTime).toLocaleDateString([], { month: 'short', day: 'numeric' })}</b></div>}
         </div>
       ) : gone ? (
         <div className="pd-hero"><p className="faint">That market has closed or is all but decided. Its shares are in Positions below, and at the close it pays $1 a share to the winning side.</p></div>
@@ -163,7 +174,7 @@ export function PredDesk({ room, wallet }: { room: Room; wallet: WalletState }) 
           <div className="pd-outs">
             {m.outcomes.map((oc, i) => (
               <button key={i} className={`pd-out ${i === 0 ? 'yes' : 'no'}${outcome === i ? ' on' : ''}`} onClick={() => setOutcome(i as 0 | 1)}>
-                <span>{oc.label}</span><b className="num">{cents(side === 'buy' ? oc.ask : oc.bid)}</b>
+                <span className="pd-olabel" title={oc.label}>{oc.label}</span><b className="num">{cents(side === 'buy' ? oc.ask : oc.bid)}</b>
               </button>
             ))}
           </div>
