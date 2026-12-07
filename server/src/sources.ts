@@ -21,7 +21,7 @@ export async function phoenixFills(wallet: string): Promise<PhoenixFill[]> {
   return v;
 }
 
-export interface PmMarket { /** CLOB token ids of the two outcomes */ tokens?: [string, string]; marketId: string; eventTitle: string; title: string; yesLabel: string; noLabel: string; closeTime: number; icon?: string; category: string; volume: number; /** Polymarket's price of the first outcome, 0..1 */ yesPrice: number | null; /** crypto, sports; live = the game is being played right now */ kinds: PickCat[]; /** when the market's window opens (up/down markets), unix seconds */ startTime?: number }
+export interface PmMarket { /** CLOB token ids of the two outcomes */ tokens?: [string, string]; marketId: string; eventTitle: string; title: string; yesLabel: string; noLabel: string; closeTime: number; icon?: string; category: string; volume: number; /** Polymarket's price of the first outcome, 0..1 */ yesPrice: number | null; /** crypto, sports; live = the game is being played right now */ kinds: PickCat[]; /** when the market's window opens (up/down markets), unix seconds */ startTime?: number; /** up/down: the coin, the window length, and the price it must end above */ coin?: string; span?: string; priceToBeat?: number }
 export type PickCat = 'crypto' | 'sports' | 'live';
 const CRYPTO = /\b(bitcoin|btc|ethereum|eth|solana|sol|xrp|ripple|dogecoin|doge|crypto|bnb|hyperliquid|hype|cardano|ada|litecoin|ltc|memecoin|stablecoin|microstrategy)\b/i;
 let markets = new Map<string, PmMarket>();
@@ -70,21 +70,23 @@ export function startSources() {
 // ---- crypto Up or Down: 15-minute, hourly and 4-hour windows for BTC, ETH, SOL, XRP, read series by series ----
 // (they trade little each, so the volume-sorted list above never reaches them)
 const UPDOWN_SLUGS = ['btc', 'eth', 'sol', 'solana', 'xrp'].flatMap((c) => ['5m', '15m', 'hourly', '4h'].map((w) => `${c}-up-or-down-${w}`));
-let seriesIds: { at: number; ids: string[] } = { at: 0, ids: [] };
+let seriesIds: { at: number; ids: { id: string; slug: string }[] } = { at: 0, ids: [] };
 let updown = new Map<string, PmMarket>();
 async function refreshUpDown() {
   if (Date.now() - seriesIds.at > 6 * 3600_000) {
-    const ids: string[] = [];
+    const ids: { id: string; slug: string }[] = [];
     for (const slug of UPDOWN_SLUGS) {
       const r = await fetch(`${GAMMA}/series?slug=${slug}`, { signal: AbortSignal.timeout(10_000) }).catch(() => null);
       const d: any[] = r?.ok ? await r.json().catch(() => []) : [];
-      if (d[0]?.id && d[0]?.active !== false) ids.push(String(d[0].id));
+      if (d[0]?.id && d[0]?.active !== false) ids.push({ id: String(d[0].id), slug });
     }
     if (ids.length) seriesIds = { at: Date.now(), ids };
   }
   const next = new Map<string, PmMarket>();
   const from = new Date().toISOString();
-  for (const id of seriesIds.ids) {
+  for (const { id, slug } of seriesIds.ids) {
+    const coin = ({ btc: 'BTC', eth: 'ETH', sol: 'SOL', solana: 'SOL', xrp: 'XRP' } as Record<string, string>)[slug.split('-')[0]];
+    const span = ({ '5m': '5 min', '15m': '15 min', hourly: '1 hour', '4h': '4 hours' } as Record<string, string>)[slug.split('-').pop()!];
     const r = await fetch(`${GAMMA}/events?series_id=${id}&closed=false&end_date_min=${from}&limit=50&order=endDate&ascending=true`, { signal: AbortSignal.timeout(15_000) }).catch(() => null);
     const evs: any[] = r?.ok ? await r.json().catch(() => []) : [];
     for (const ev of evs) for (const m of ev.markets ?? []) {
@@ -96,6 +98,7 @@ async function refreshUpDown() {
         marketId: `POLY-${m.id}`, eventTitle: ev.title ?? m.question, title: m.question, yesLabel: outs[0], noLabel: outs[1],
         closeTime: Date.parse(m.endDate), icon: m.icon || ev.icon || undefined, category: 'crypto', volume: Number(m.volume24hr) || 0,
         yesPrice: px[0] > 0 && px[0] < 1 ? px[0] : null, kinds: ['crypto'], startTime: start > 0 ? start / 1000 : undefined, tokens: tokensOf(m),
+        coin, span, priceToBeat: Number(ev.eventMetadata?.priceToBeat) > 0 ? Number(ev.eventMetadata.priceToBeat) : undefined,
       });
     }
   }

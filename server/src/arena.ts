@@ -470,6 +470,12 @@ export async function deskMarkets(): Promise<DeskMarket[]> {
   return list;
 }
 const candleCache = new Map<string, { at: number; d: unknown }>();
+/** an up/down window's opening price from the Phoenix one-minute candle, until Polymarket publishes its own */
+async function openAt(coin: string, start?: number): Promise<number | null> {
+  if (!start || start > now() || !['BTC', 'ETH', 'SOL'].includes(coin)) return null;
+  const d = (await candles(coin, '1m').catch(() => [])) as { t: number; o: number }[];
+  return d.find((c) => c.t === Math.floor(start / 60) * 60)?.o ?? null;
+}
 async function candles(symbol: string, tf: string) {
   const key = symbol + tf, hit = candleCache.get(key);
   if (hit && Date.now() - hit.at < 4000) return hit.d;
@@ -794,7 +800,7 @@ async function predDo(row: RoomRow, wallet: string, q: PredReq, sig: string): Pr
     if (!qt) throw new Error('Recorded on devnet but not filled: no live price.');
     const held = db.prepare('SELECT size FROM paper_pos WHERE room = ? AND wallet = ? AND symbol = ?').get(row.pda, wallet, sym) as { size: number } | undefined;
     if (!held) throw new Error('Recorded on devnet but not filled: the position is gone.');
-    if (q.px != null && qt.bid < q.px - 0.03) throw new Error(`Recorded on devnet but not filled: the price moved from ${(q.px * 100).toFixed(1)}¢ to ${(qt.bid * 100).toFixed(1)}¢. Place it again.`);
+    if (q.px != null && qt.bid < q.px - 0.05) throw new Error(`Recorded on devnet but not filled: the price moved from ${(q.px * 100).toFixed(1)}¢ to ${(qt.bid * 100).toFixed(1)}¢. Place it again.`);
     const shares = q.frac! >= 0.999 ? held.size : held.size * q.frac!;
     paperFill(row.pda, wallet, k, sym, -shares, qt.bid, 1, 'order', sig, 0);
     return `Sold ${shares.toFixed(2)} ${meta.label} at ${(qt.bid * 100).toFixed(1)}¢ for $${(shares * qt.bid).toFixed(2)}.`;
@@ -802,7 +808,7 @@ async function predDo(row: RoomRow, wallet: string, q: PredReq, sig: string): Pr
   const m = pmMarket(q.market)!;
   const qt = (await pmQuotes([m.tokens![q.outcome]], 1500)).get(m.tokens![q.outcome]);
   if (!qt) throw new Error('Recorded on devnet but not filled: no live price for this market right now.');
-  if (q.px != null && qt.ask > q.px + 0.03) throw new Error(`Recorded on devnet but not filled: the price moved from ${(q.px * 100).toFixed(1)}¢ to ${(qt.ask * 100).toFixed(1)}¢. Place it again.`);
+  if (q.px != null && qt.ask > q.px + 0.05) throw new Error(`Recorded on devnet but not filled: the price moved from ${(q.px * 100).toFixed(1)}¢ to ${(qt.ask * 100).toFixed(1)}¢. Place it again.`);
   // checked again with no await before the fill, so two orders sent together can't both spend the same cash
   const fresh = paperBook(row.pda, wallet, marks);
   if (q.usd! > fresh.free + 1e-6) throw new Error(`Recorded on devnet but not filled: $${Math.max(0, fresh.free).toFixed(2)} is free.`);
@@ -1128,7 +1134,11 @@ export async function arenaRoute(req: IncomingMessage, url: URL, readBody: (r: I
       const uni = predUniverse(row);
       const q = await predQuotesShared(row.pda, uni.flatMap((m) => m.tokens!));
       const side = (tok: string) => { const x = q.get(tok); return x ? { bid: x.bid, ask: x.ask } : null; };
+      const spots = new Map((await deskMarkets().catch(() => [])).map((x) => [x.symbol, x.mark]));
+      const ptbs = new Map<string, number | null>();
+      for (const m of uni) if (m.coin) ptbs.set(m.marketId, m.priceToBeat ?? (await openAt(m.coin, m.startTime)));
       const markets = uni.map((m) => ({ marketId: m.marketId, event: m.eventTitle, title: m.title, icon: m.icon ?? null, closeTime: m.closeTime, startTime: m.startTime ?? null, volume: m.volume,
+        coin: m.coin ?? null, span: m.span ?? null, priceToBeat: ptbs.get(m.marketId) ?? null, spot: m.coin ? spots.get(m.coin) ?? null : null,
         outcomes: [{ label: m.yesLabel ?? 'Yes', token: m.tokens![0], ...side(m.tokens![0]) }, { label: m.noLabel ?? 'No', token: m.tokens![1], ...side(m.tokens![1]) }] }));
       const w = url.searchParams.get('wallet');
       const start = startOf(row.pda);
